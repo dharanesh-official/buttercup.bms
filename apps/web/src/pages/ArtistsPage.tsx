@@ -5,11 +5,17 @@ import {
   Artist,
   Category,
   ArtistSchema,
+  ContactEntry,
+  getContactList,
+  isMissingColumnError,
   normalizeCategory,
   normalizeCity,
+  mergeCityNames,
   formatCurrencyINR
 } from '@buttercup/shared';
 import { formatFriendlyError } from '../lib/security';
+import { saveCityName, useSavedCities } from '../lib/cities';
+import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
 import { Search, Plus, Trash2, Edit2, AlertCircle, Filter, X } from 'lucide-react';
 
 export const ArtistsPage: React.FC = () => {
@@ -24,12 +30,12 @@ export const ArtistsPage: React.FC = () => {
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
 
   // Form State
-  const [formName, setFormName] = useState('');
-  const [formPhone, setFormPhone] = useState('');
   const [formCategory, setFormCategory] = useState('');
+  const [formName, setFormName] = useState('');
+  const [contacts, setContacts] = useState<ContactEntry[]>([{ name: '', phone: '' }]);
   const [formCost, setFormCost] = useState('');
+  const [formArea, setFormArea] = useState('');
   const [formCity, setFormCity] = useState('');
-  const [showCitySuggestions, setShowCitySuggestions] = useState(false);
   const [formDate, setFormDate] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -64,8 +70,10 @@ export const ArtistsPage: React.FC = () => {
     }
   });
 
-  // Unique cities list for filtering
-  const cities = Array.from(new Set(artists.map((a) => a.city).filter(Boolean))) as string[];
+  const { data: savedCities = [] } = useSavedCities();
+
+  // Unique normalized cities list for filtering and suggestions
+  const cities = mergeCityNames(savedCities, artists.map((a) => a.city));
 
   // Filtered categories suggestions
   const normalizedInput = normalizeCategory(formCategory);
@@ -73,20 +81,14 @@ export const ArtistsPage: React.FC = () => {
     c.name.includes(normalizedInput)
   );
 
-  // Filtered cities suggestions
-  const normalizedCityInput = normalizeCity(formCity);
-  const suggestedCities = cities.filter((c) =>
-    c.includes(normalizedCityInput)
-  );
-
   const openAddModal = () => {
     setEditingArtist(null);
-    setFormName('');
-    setFormPhone('');
     setFormCategory('');
+    setFormName('');
+    setContacts([{ name: 'Primary', phone: '' }]);
     setFormCost('');
+    setFormArea('');
     setFormCity('');
-    setShowCitySuggestions(false);
     setFormDate(new Date().toISOString().split('T')[0]);
     setFormError(null);
     setIsModalOpen(true);
@@ -94,46 +96,67 @@ export const ArtistsPage: React.FC = () => {
 
   const openEditModal = (artist: Artist) => {
     setEditingArtist(artist);
-    setFormName(artist.name);
-    setFormPhone(artist.phone);
     setFormCategory(artist.category);
+    setFormName(artist.name);
+    const existingContacts = getContactList(artist.contacts, 'Primary', artist.phone);
+    setContacts(existingContacts.length > 0 ? existingContacts : [{ name: 'Primary', phone: '' }]);
     setFormCost(artist.cost.toString());
-    setFormCity(artist.city || '');
-    setShowCitySuggestions(false);
-    setFormDate(artist.booking_date || new Date().toISOString().split('T')[0]);
+    setFormArea(artist.area || '');
+    setFormCity(normalizeCity(artist.city || ''));
+    setFormDate(artist.enquiry_date || artist.booking_date || new Date().toISOString().split('T')[0]);
     setFormError(null);
     setIsModalOpen(true);
+  };
+
+  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
+    setContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
+  };
+
+  const addContactRow = () => {
+    setContacts((prev) => [...prev, { name: '', phone: '' }]);
+  };
+
+  const removeContactRow = (index: number) => {
+    setContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
   };
 
   const saveMutation = useMutation({
     mutationFn: async () => {
       const cleanCategory = normalizeCategory(formCategory);
+      const cleanedContacts = contacts
+        .map((c) => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
+        .filter((c) => c.phone.length > 0);
 
       // Validate inputs with Zod
       const validated = ArtistSchema.parse({
-        name: formName,
-        phone: formPhone,
         category: cleanCategory,
+        name: formName,
+        phone: cleanedContacts[0]?.phone || '',
+        contacts: cleanedContacts,
         cost: Number(formCost),
-        city: formCity || null,
-        booking_date: formDate || null
+        area: formArea || '',
+        city: formCity,
+        enquiry_date: formDate || null
       });
 
       if (!isLiveSupabase) {
         localStore.saveCategory({ id: 'c_' + Date.now(), name: cleanCategory, created_at: new Date().toISOString() });
+        await saveCityName(validated.city);
         localStore.saveArtist({
           id: editingArtist?.id,
           name: validated.name,
           phone: validated.phone,
+          contacts: validated.contacts,
           category: validated.category,
           cost: validated.cost,
+          area: validated.area,
           city: validated.city,
-          booking_date: validated.booking_date
+          enquiry_date: validated.enquiry_date
         });
         return;
       }
 
-      // Ensure category exists or insert it
+      // Ensure category and city are saved
       const categoryExists = categories.some((c) => c.name === cleanCategory);
       if (!categoryExists) {
         const { error: catErr } = await supabase.from('categories').insert([{ name: cleanCategory }]);
@@ -141,41 +164,74 @@ export const ArtistsPage: React.FC = () => {
           console.warn('Note on category insertion:', catErr.message);
         }
       }
+      await saveCityName(validated.city);
+
+      const payload = {
+        name: validated.name,
+        phone: validated.phone,
+        contacts: validated.contacts,
+        category: validated.category,
+        cost: validated.cost,
+        area: validated.area,
+        city: validated.city,
+        enquiry_date: validated.enquiry_date
+      };
+
+      const writeLegacyArtist = async (isUpdate: boolean) => {
+        const { enquiry_date, ...rest } = payload;
+        const withLegacyCol = { ...rest, booking_date: enquiry_date };
+        const attempt = isUpdate
+          ? await supabase.from('artists').update(withLegacyCol).eq('id', editingArtist!.id).select('id').single()
+          : await supabase.from('artists').insert([withLegacyCol]).select('id').single();
+        if (!attempt.error) return attempt.data;
+        if (isMissingColumnError(attempt.error)) {
+          if (validated.contacts.length > 1) {
+            throw new Error('Please run supabase/upgrade_v3_area_city_contacts.sql in Supabase SQL Editor to save multiple contact numbers.');
+          }
+          const { contacts: _omitContacts, area: _omitArea, ...minimalPayload } = withLegacyCol;
+          const retry = isUpdate
+            ? await supabase.from('artists').update(minimalPayload).eq('id', editingArtist!.id).select('id').single()
+            : await supabase.from('artists').insert([minimalPayload]).select('id').single();
+          if (retry.error) throw retry.error;
+          return retry.data;
+        }
+        throw attempt.error;
+      };
 
       if (editingArtist) {
         const { error } = await supabase
           .from('artists')
-          .update({
-            name: validated.name,
-            phone: validated.phone,
-            category: validated.category,
-            cost: validated.cost,
-            city: validated.city,
-            booking_date: validated.booking_date
-          })
+          .update(payload)
           .eq('id', editingArtist.id);
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            await writeLegacyArtist(true);
+          } else {
+            throw error;
+          }
+        }
         await logUserActivity('UPDATE', 'ARTISTS', editingArtist.id, { name: validated.name });
       } else {
         const { data, error } = await supabase
           .from('artists')
-          .insert([{
-            name: validated.name,
-            phone: validated.phone,
-            category: validated.category,
-            cost: validated.cost,
-            city: validated.city,
-            booking_date: validated.booking_date
-          }])
+          .insert([payload])
           .select('id')
           .single();
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            const saved = await writeLegacyArtist(false);
+            await logUserActivity('CREATE', 'ARTISTS', saved.id, { name: validated.name });
+            return;
+          }
+          throw error;
+        }
         await logUserActivity('CREATE', 'ARTISTS', data.id, { name: validated.name });
       }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['artists'] });
       queryClient.invalidateQueries({ queryKey: ['categories'] });
+      queryClient.invalidateQueries({ queryKey: ['cities'] });
       setIsModalOpen(false);
     },
     onError: (err: any) => {
@@ -201,12 +257,13 @@ export const ArtistsPage: React.FC = () => {
 
   // Filter and search artists
   const filteredArtists = artists.filter((artist) => {
+    const artistContacts = getContactList(artist.contacts, 'Primary', artist.phone);
     const matchesSearch =
       artist.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      artist.phone.includes(searchTerm) ||
-      artist.category.toLowerCase().includes(searchTerm.toLowerCase());
+      artist.category.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      artistContacts.some((c) => c.name.toLowerCase().includes(searchTerm.toLowerCase()) || c.phone.includes(searchTerm));
     const matchesCategory = selectedCategory === 'ALL' || artist.category === selectedCategory;
-    const matchesCity = selectedCity === 'ALL' || artist.city === selectedCity;
+    const matchesCity = selectedCity === 'ALL' || normalizeCity(artist.city || '') === selectedCity;
 
     return matchesSearch && matchesCategory && matchesCity;
   });
@@ -279,9 +336,9 @@ export const ArtistsPage: React.FC = () => {
             <tr className="border-b border-[#E5E7EB] bg-[#F8F8F8] text-[#6B7280]">
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Artist Name</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Category</th>
-              <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Date</th>
+              <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Enquiry Date</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Phone</th>
-              <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">City</th>
+              <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Area / City</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider text-right">Standard Rate</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider text-right">Actions</th>
             </tr>
@@ -302,17 +359,26 @@ export const ArtistsPage: React.FC = () => {
                       {artist.category}
                     </span>
                   </td>
-                  <td className="py-2 px-3 text-[#4B5563]">{artist.booking_date || '—'}</td>
+                  <td className="py-2 px-3 text-[#4B5563]">{artist.enquiry_date || artist.booking_date || '—'}</td>
                   <td className="py-2 px-3">
-                    <a
-                      href={`tel:${artist.phone}`}
-                      className="text-[#C62828] hover:underline font-medium inline-flex items-center gap-1"
-                      title="Click to call artist"
-                    >
-                      <span>{artist.phone}</span>
-                    </a>
+                    <div className="space-y-0.5">
+                      {getContactList(artist.contacts, 'Primary', artist.phone).map((c, idx) => (
+                        <div key={idx} className="flex items-center gap-1.5">
+                          <span className="text-[10px] text-[#6B7280] font-medium">{c.name}:</span>
+                          <a
+                            href={`tel:${c.phone}`}
+                            className="text-[#C62828] hover:underline font-medium inline-flex items-center gap-1"
+                            title={`Click to call ${c.name}`}
+                          >
+                            <span>{c.phone}</span>
+                          </a>
+                        </div>
+                      ))}
+                    </div>
                   </td>
-                  <td className="py-2 px-3 text-[#4B5563]">{artist.city || '—'}</td>
+                  <td className="py-2 px-3 text-[#4B5563]">
+                    {artist.area ? `${artist.area}, ` : ''}{artist.city || '—'}
+                  </td>
                   <td className="py-2 px-3 text-right font-medium text-[#222222]">
                     {formatCurrencyINR(artist.cost)}
                   </td>
@@ -394,53 +460,12 @@ export const ArtistsPage: React.FC = () => {
                 e.preventDefault();
                 saveMutation.mutate();
               }}
-              className="space-y-3"
+              className="space-y-3 max-h-[75vh] overflow-y-auto pr-1"
             >
-              <div>
-                <label className="block text-xs font-medium text-[#222222] mb-1">
-                  Artist Full Name *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                  placeholder="e.g. Aarav Sharma"
-                  className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#222222] mb-1">
-                  Date / Booking Date *
-                </label>
-                <input
-                  type="date"
-                  required
-                  value={formDate}
-                  onChange={(e) => setFormDate(e.target.value)}
-                  className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#222222] mb-1">
-                  Phone Number *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={formPhone}
-                  onChange={(e) => setFormPhone(e.target.value)}
-                  placeholder="e.g. 9876543210"
-                  className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                />
-              </div>
-
-              {/* Dynamic Category Input with Suggestions and Normalization */}
+              {/* 1. Category FIRST */}
               <div className="relative">
                 <label className="block text-xs font-medium text-[#222222] mb-1">
-                  Category * (Alphabets only, auto-converted to uppercase)
+                  1. Category * (Alphabets only, auto-converted to uppercase)
                 </label>
                 <input
                   type="text"
@@ -448,7 +473,6 @@ export const ArtistsPage: React.FC = () => {
                   value={formCategory}
                   onFocus={() => setShowCategorySuggestions(true)}
                   onChange={(e) => {
-                    // Auto-normalize on input
                     const clean = normalizeCategory(e.target.value);
                     setFormCategory(clean);
                     setShowCategorySuggestions(true);
@@ -477,6 +501,90 @@ export const ArtistsPage: React.FC = () => {
                 )}
               </div>
 
+              {/* 2. Artist Name SECOND */}
+              <div>
+                <label className="block text-xs font-medium text-[#222222] mb-1">
+                  2. Artist Full Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                  placeholder="e.g. Aarav Sharma"
+                  className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
+                />
+              </div>
+
+              {/* 3. Multiple Contact Numbers with Labels */}
+              <div className="space-y-2 bg-[#F8FAFC] p-2.5 border border-[#E5E7EB] rounded-sm">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold text-[#222222]">
+                    Contact Numbers *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={addContactRow}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C62828] hover:underline"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Number</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {contacts.map((c, idx) => (
+                    <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                      <div className="col-span-5">
+                        <input
+                          type="text"
+                          required
+                          value={c.name}
+                          onChange={(e) => handleContactChange(idx, 'name', e.target.value)}
+                          placeholder="Label (e.g. Primary, Office)"
+                          className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
+                        />
+                      </div>
+                      <div className={contacts.length > 1 ? 'col-span-6' : 'col-span-7'}>
+                        <input
+                          type="tel"
+                          required
+                          value={c.phone}
+                          onChange={(e) => handleContactChange(idx, 'phone', e.target.value)}
+                          placeholder="9876543210"
+                          className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
+                        />
+                      </div>
+                      {contacts.length > 1 && (
+                        <div className="col-span-1 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => removeContactRow(idx)}
+                            className="p-1 text-gray-400 hover:text-[#C62828]"
+                            title="Remove contact"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#222222] mb-1">
+                  Enquiry Date *
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={formDate}
+                  onChange={(e) => setFormDate(e.target.value)}
+                  className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
+                />
+              </div>
+
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="block text-xs font-medium text-[#222222] mb-1">
@@ -493,43 +601,28 @@ export const ArtistsPage: React.FC = () => {
                     className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
                   />
                 </div>
-                <div className="relative">
+                <div>
                   <label className="block text-xs font-medium text-[#222222] mb-1">
-                    City (Optional - Alphabets only, auto-converted to uppercase)
+                    Area (Optional)
                   </label>
                   <input
                     type="text"
-                    value={formCity}
-                    onFocus={() => setShowCitySuggestions(true)}
-                    onChange={(e) => {
-                      const clean = normalizeCity(e.target.value);
-                      setFormCity(clean);
-                      setShowCitySuggestions(true);
-                    }}
-                    placeholder="e.g. MUMBAI"
-                    className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs font-mono uppercase rounded-sm focus:outline-none focus:border-[#C62828]"
+                    value={formArea}
+                    onChange={(e) => setFormArea(e.target.value)}
+                    placeholder="e.g. RS Puram"
+                    className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
                   />
-
-                  {showCitySuggestions && suggestedCities.length > 0 && (
-                    <div className="absolute z-10 w-full mt-1 bg-white border border-[#E5E7EB] rounded-sm shadow-md max-h-36 overflow-y-auto">
-                      {suggestedCities.map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          onClick={() => {
-                            setFormCity(c);
-                            setShowCitySuggestions(false);
-                          }}
-                          className="w-full text-left px-3 py-1.5 text-xs text-[#222222] hover:bg-[#FEF2F2] hover:text-[#C62828] border-b border-gray-50 last:border-none flex justify-between items-center"
-                        >
-                          <span>{c}</span>
-                          <span className="text-[10px] text-gray-400">Existing</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
               </div>
+
+              <CityAutocompleteInput
+                value={formCity}
+                onChange={setFormCity}
+                cities={cities}
+                label="City * (Mandatory - Auto-uppercase & auto-saved)"
+                placeholder="e.g. MUMBAI"
+                required
+              />
 
               <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E7EB]">
                 <button

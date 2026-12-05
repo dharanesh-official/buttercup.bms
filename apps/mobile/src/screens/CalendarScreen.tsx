@@ -5,23 +5,37 @@ import {
   View,
   ScrollView,
   TouchableOpacity,
-  FlatList
+  Modal,
+  TextInput,
+  Alert
 } from 'react-native';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { colors } from '../theme/colors';
 import { isLiveSupabase, supabase } from '../lib/supabase';
 import { mobileStore } from '../lib/mobileStore';
-import { EventRecord, Artist, formatCurrencyINR } from '@buttercup/shared';
+import {
+  CalendarTask,
+  EventRecord,
+  getContactList,
+  formatCurrencyINR
+} from '@buttercup/shared';
+import {
+  createMobileCalendarTask,
+  deleteMobileCalendarTask,
+  fetchMobileCalendarTasks
+} from '../lib/calendarTasks';
 import {
   ChevronLeft,
   ChevronRight,
   Calendar as CalendarIcon,
   MapPin,
-  Phone,
-  Mic2,
-  Clock,
-  CheckCircle,
-  AlertCircle
+  CheckSquare,
+  Plus,
+  Trash2,
+  X,
+  FolderPlus,
+  ListTodo,
+  ArrowRight
 } from 'lucide-react-native';
 
 const DAYS_OF_WEEK = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -30,9 +44,24 @@ const MONTH_NAMES = [
   'July', 'August', 'September', 'October', 'November', 'December'
 ];
 
-export const CalendarScreen: React.FC = () => {
+interface CalendarScreenProps {
+  onCreateEventForDate?: (dateStr: string) => void;
+}
+
+export const CalendarScreen: React.FC<CalendarScreenProps> = ({
+  onCreateEventForDate
+}) => {
+  const queryClient = useQueryClient();
   const [currentDate, setCurrentDate] = useState(new Date());
-  const [selectedDayStr, setSelectedDayStr] = useState(new Date().toISOString().split('T')[0]);
+  const [selectedDayStr, setSelectedDayStr] = useState(
+    new Date().toISOString().split('T')[0]
+  );
+
+  // Date Action Modal State (Option 1: Event | Option 2: Task)
+  const [actionDateStr, setActionDateStr] = useState<string | null>(null);
+  const [actionMode, setActionMode] = useState<'choose' | 'task'>('choose');
+  const [taskDescription, setTaskDescription] = useState('');
+  const [taskError, setTaskError] = useState<string | null>(null);
 
   const year = currentDate.getFullYear();
   const month = currentDate.getMonth();
@@ -47,13 +76,36 @@ export const CalendarScreen: React.FC = () => {
     }
   });
 
-  const { data: artists = [] } = useQuery({
-    queryKey: ['mobile-calendar-artists'],
-    queryFn: async () => {
-      if (!isLiveSupabase) return mobileStore.getArtists();
-      const { data, error } = await supabase.from('artists').select('*');
-      if (error) throw error;
-      return (data || []) as Artist[];
+  const { data: tasks = [] } = useQuery<CalendarTask[]>({
+    queryKey: ['mobile-calendar-tasks'],
+    queryFn: fetchMobileCalendarTasks
+  });
+
+  const createTaskMutation = useMutation({
+    mutationFn: async () => {
+      if (!actionDateStr) throw new Error('No date selected');
+      return createMobileCalendarTask({
+        task_date: actionDateStr,
+        description: taskDescription
+      });
+    },
+    onSuccess: (created) => {
+      queryClient.invalidateQueries({ queryKey: ['mobile-calendar-tasks'] });
+      setSelectedDayStr(created.task_date);
+      setActionDateStr(null);
+      setActionMode('choose');
+      setTaskDescription('');
+      setTaskError(null);
+    },
+    onError: (err: any) => {
+      setTaskError(err?.errors?.[0]?.message || err?.message || 'Could not save task');
+    }
+  });
+
+  const deleteTaskMutation = useMutation({
+    mutationFn: deleteMobileCalendarTask,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['mobile-calendar-tasks'] });
     }
   });
 
@@ -69,6 +121,25 @@ export const CalendarScreen: React.FC = () => {
     setCurrentDate(new Date(year, month + 1, 1));
   };
 
+  const openDateActionModal = (dateStr: string, mode: 'choose' | 'task' = 'choose') => {
+    setSelectedDayStr(dateStr);
+    setActionDateStr(dateStr);
+    setActionMode(mode);
+    setTaskDescription('');
+    setTaskError(null);
+  };
+
+  const handleDeleteTask = (task: CalendarTask) => {
+    Alert.alert('Delete Task', 'Remove this task from the calendar?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => deleteTaskMutation.mutate(task.id)
+      }
+    ]);
+  };
+
   // Build calendar matrix
   const daysArray = [];
   for (let i = 0; i < firstDayIndex; i++) {
@@ -79,14 +150,14 @@ export const CalendarScreen: React.FC = () => {
     daysArray.push({ day: d, dateStr: dStr });
   }
 
-  // Items for selected date
+  // Items for selected date (Events & Tasks only; Artist/Venue enquiry dates are excluded)
   const dayEvents = events.filter((e) => {
     const start = e.event_start_date || e.event_date;
     const end = e.event_end_date || start;
     return selectedDayStr >= start && selectedDayStr <= end;
   });
 
-  const dayArtists = artists.filter((a) => a.booking_date === selectedDayStr);
+  const dayTasks = tasks.filter((t) => t.task_date === selectedDayStr);
 
   return (
     <View style={styles.container}>
@@ -96,7 +167,9 @@ export const CalendarScreen: React.FC = () => {
           <Text style={styles.monthTitle}>
             {MONTH_NAMES[month]} {year}
           </Text>
-          <Text style={styles.navSubtitle}>Production schedule & artist bookings</Text>
+          <Text style={styles.navSubtitle}>
+            Tap any date to create an Event or Task
+          </Text>
         </View>
 
         <View style={styles.monthArrows}>
@@ -109,7 +182,22 @@ export const CalendarScreen: React.FC = () => {
         </View>
       </View>
 
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Legend */}
+        <View style={styles.legendRow}>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendDot, { backgroundColor: colors.primary }]} />
+            <Text style={styles.legendText}>Events</Text>
+          </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendDot, { backgroundColor: '#2563EB' }]} />
+            <Text style={styles.legendText}>Tasks</Text>
+          </View>
+        </View>
+
         {/* Calendar Grid Box */}
         <View style={styles.calendarCard}>
           {/* Weekday headers */}
@@ -137,7 +225,7 @@ export const CalendarScreen: React.FC = () => {
                 return item.dateStr >= s && item.dateStr <= en;
               });
 
-              const hasArtist = artists.some((a) => a.booking_date === item.dateStr);
+              const hasTasks = tasks.some((t) => t.task_date === item.dateStr);
 
               return (
                 <TouchableOpacity
@@ -147,7 +235,7 @@ export const CalendarScreen: React.FC = () => {
                     isSelected && styles.dayCellSelected,
                     isToday && !isSelected && styles.dayCellToday
                   ]}
-                  onPress={() => setSelectedDayStr(item.dateStr)}
+                  onPress={() => openDateActionModal(item.dateStr, 'choose')}
                 >
                   <Text
                     style={[
@@ -169,7 +257,7 @@ export const CalendarScreen: React.FC = () => {
                         ]}
                       />
                     )}
-                    {hasArtist && (
+                    {hasTasks && (
                       <View
                         style={[
                           styles.dot,
@@ -185,15 +273,25 @@ export const CalendarScreen: React.FC = () => {
         </View>
 
         {/* Selected Date Header */}
-        <View style={styles.selectedDateHeader}>
-          <CalendarIcon size={16} color={colors.primary} />
-          <Text style={styles.selectedDateText}>
-            Schedule for {selectedDayStr}
-          </Text>
+        <View style={styles.selectedDateRow}>
+          <View style={styles.selectedDateHeader}>
+            <CalendarIcon size={16} color={colors.primary} />
+            <Text style={styles.selectedDateText}>
+              Schedule for {selectedDayStr}
+            </Text>
+          </View>
+
+          <TouchableOpacity
+            style={styles.quickAddBtn}
+            onPress={() => openDateActionModal(selectedDayStr, 'choose')}
+          >
+            <Plus size={13} color={colors.primary} />
+            <Text style={styles.quickAddBtnText}>Add Event / Task</Text>
+          </TouchableOpacity>
         </View>
 
         {/* Scheduled Events Section */}
-        <Text style={styles.sectionHeading}>ACTIVE PRODUCTIONS ({dayEvents.length})</Text>
+        <Text style={styles.sectionHeading}>EVENTS ({dayEvents.length})</Text>
         {dayEvents.length === 0 ? (
           <View style={styles.emptyDayBox}>
             <Text style={styles.emptyDayText}>No events scheduled on this date.</Text>
@@ -226,16 +324,29 @@ export const CalendarScreen: React.FC = () => {
                 </View>
               </View>
 
-              <View style={styles.eventMetaRow}>
-                <MapPin size={12} color={colors.textSecondary} />
-                <Text style={styles.eventMetaText}>{ev.location}</Text>
-              </View>
+              {ev.location || ev.area || ev.city ? (
+                <View style={styles.eventMetaRow}>
+                  <MapPin size={12} color={colors.textSecondary} />
+                  <Text style={styles.eventMetaText}>
+                    {ev.event_type === 'TICKETED'
+                      ? [ev.location, ev.area, ev.city].filter(Boolean).join(', ')
+                      : [ev.area, ev.city || ev.location].filter(Boolean).join(', ')}
+                  </Text>
+                </View>
+              ) : null}
 
-              <View style={styles.eventMetaRow}>
-                <Text style={styles.eventMetaText}>
-                  Client: {ev.customer_name} • {ev.customer_phone}
-                </Text>
-              </View>
+              {ev.customer_name ? (
+                <View style={styles.eventMetaRow}>
+                  <Text style={styles.eventMetaText}>
+                    Client: {ev.customer_name}
+                    {getContactList(ev.customer_contacts, 'Primary', ev.customer_phone).length > 0
+                      ? ` • ${getContactList(ev.customer_contacts, 'Primary', ev.customer_phone)
+                          .map((c) => `${c.name}: ${c.phone}`)
+                          .join(', ')}`
+                      : ''}
+                  </Text>
+                </View>
+              ) : null}
 
               <View style={styles.budgetRow}>
                 <Text style={styles.budgetLabel}>Budget:</Text>
@@ -245,41 +356,151 @@ export const CalendarScreen: React.FC = () => {
           ))
         )}
 
-        {/* Scheduled Artists Section */}
-        <Text style={[styles.sectionHeading, { marginTop: 14 }]}>
-          ARTIST BOOKINGS ({dayArtists.length})
-        </Text>
-        {dayArtists.length === 0 ? (
+        {/* Scheduled Tasks Section */}
+        <View style={styles.taskSectionHeader}>
+          <Text style={[styles.sectionHeading, { marginBottom: 0 }]}>
+            TASKS ({dayTasks.length})
+          </Text>
+          <TouchableOpacity onPress={() => openDateActionModal(selectedDayStr, 'task')}>
+            <Text style={styles.addTaskLink}>+ Add Task</Text>
+          </TouchableOpacity>
+        </View>
+
+        {dayTasks.length === 0 ? (
           <View style={styles.emptyDayBox}>
-            <Text style={styles.emptyDayText}>No artist bookings scheduled on this date.</Text>
+            <Text style={styles.emptyDayText}>No tasks saved for this date.</Text>
           </View>
         ) : (
-          dayArtists.map((art) => (
-            <View key={art.id} style={styles.artistItemCard}>
-              <View style={styles.artistHeaderRow}>
-                <View style={styles.artistTitleRow}>
-                  <Mic2 size={14} color="#2563EB" />
-                  <Text style={styles.artistItemName}>{art.name}</Text>
+          dayTasks.map((t) => (
+            <View key={t.id} style={styles.taskItemCard}>
+              <View style={styles.taskHeaderRow}>
+                <View style={styles.taskTitleRow}>
+                  <CheckSquare size={15} color="#2563EB" />
+                  <Text style={styles.taskDateTag}>{t.task_date}</Text>
                 </View>
-                <Text style={styles.artistCategoryPill}>{art.category}</Text>
+                <TouchableOpacity onPress={() => handleDeleteTask(t)} style={{ padding: 4 }}>
+                  <Trash2 size={14} color={colors.primary} />
+                </TouchableOpacity>
               </View>
-
-              <View style={styles.eventMetaRow}>
-                <Phone size={12} color={colors.textSecondary} />
-                <Text style={styles.eventMetaText}>{art.phone}</Text>
-                {art.city ? <Text style={styles.eventMetaText}>• {art.city}</Text> : null}
-              </View>
-
-              <View style={styles.budgetRow}>
-                <Text style={styles.budgetLabel}>Fee:</Text>
-                <Text style={[styles.budgetValue, { color: '#2563EB' }]}>
-                  {formatCurrencyINR(art.cost)}
-                </Text>
-              </View>
+              <Text style={styles.taskDescText}>{t.description}</Text>
             </View>
           ))
         )}
       </ScrollView>
+
+      {/* Date Cell Action Modal (Option 1: Event | Option 2: Task) */}
+      <Modal
+        visible={Boolean(actionDateStr)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setActionDateStr(null)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <View>
+                <Text style={styles.modalTitle}>
+                  {actionMode === 'choose' ? 'Add to Calendar' : 'Add Calendar Task'}
+                </Text>
+                <Text style={styles.modalSubtitle}>Date: {actionDateStr}</Text>
+              </View>
+              <TouchableOpacity onPress={() => setActionDateStr(null)}>
+                <X size={20} color={colors.textPrimary} />
+              </TouchableOpacity>
+            </View>
+
+            {actionMode === 'choose' ? (
+              <View style={styles.optionsWrap}>
+                <Text style={styles.optionsHint}>
+                  Select what you want to create on this date:
+                </Text>
+
+                <TouchableOpacity
+                  style={styles.optionCard}
+                  onPress={() => {
+                    const targetDate = actionDateStr!;
+                    setActionDateStr(null);
+                    onCreateEventForDate?.(targetDate);
+                  }}
+                >
+                  <View style={[styles.optionIconBox, { backgroundColor: colors.primaryLight }]}>
+                    <FolderPlus size={18} color={colors.primary} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.optionTitle}>Event</Text>
+                    <Text style={styles.optionDesc}>
+                      Open Event Creation with {actionDateStr} pre-filled
+                    </Text>
+                  </View>
+                  <ArrowRight size={16} color={colors.textSecondary} />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.optionCard}
+                  onPress={() => {
+                    setActionMode('task');
+                    setTaskError(null);
+                  }}
+                >
+                  <View style={[styles.optionIconBox, { backgroundColor: '#EFF6FF' }]}>
+                    <ListTodo size={18} color="#2563EB" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.optionTitle}>Task</Text>
+                    <Text style={styles.optionDesc}>
+                      Enter task details or notes for {actionDateStr}
+                    </Text>
+                  </View>
+                  <ArrowRight size={16} color={colors.textSecondary} />
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <View style={styles.taskFormWrap}>
+                {taskError ? (
+                  <View style={styles.errorBox}>
+                    <Text style={styles.errorText}>{taskError}</Text>
+                  </View>
+                ) : null}
+
+                <Text style={styles.fieldLabel}>Task Description / Notes *</Text>
+                <TextInput
+                  style={styles.taskTextArea}
+                  placeholder="Enter task details, reminders, or follow-up notes..."
+                  placeholderTextColor={colors.textMuted}
+                  multiline
+                  numberOfLines={4}
+                  textAlignVertical="top"
+                  value={taskDescription}
+                  onChangeText={setTaskDescription}
+                  autoFocus
+                />
+
+                <View style={styles.modalActionsRow}>
+                  <TouchableOpacity
+                    style={styles.secondaryBtn}
+                    onPress={() => setActionMode('choose')}
+                  >
+                    <Text style={styles.secondaryBtnText}>Back</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.primaryTaskBtn,
+                      createTaskMutation.isPending && { opacity: 0.6 }
+                    ]}
+                    disabled={createTaskMutation.isPending}
+                    onPress={() => createTaskMutation.mutate()}
+                  >
+                    <Text style={styles.primaryTaskBtnText}>
+                      {createTaskMutation.isPending ? 'Saving...' : 'Save Task'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 };
@@ -325,6 +546,28 @@ const styles = StyleSheet.create({
   scrollContent: {
     padding: 16,
     paddingBottom: 30
+  },
+  legendRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 14,
+    marginBottom: 8
+  },
+  legendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5
+  },
+  legendDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4
+  },
+  legendText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.textSecondary
   },
   calendarCard: {
     backgroundColor: '#FFFFFF',
@@ -394,16 +637,37 @@ const styles = StyleSheet.create({
     height: 4,
     borderRadius: 2
   },
+  selectedDateRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10
+  },
   selectedDateHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    marginBottom: 10
+    gap: 6
   },
   selectedDateText: {
     fontSize: 14,
     fontWeight: '800',
     color: colors.textPrimary
+  },
+  quickAddBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: colors.primaryLight,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: '#FECACA'
+  },
+  quickAddBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.primary
   },
   sectionHeading: {
     fontSize: 11,
@@ -411,6 +675,18 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
     letterSpacing: 0.5,
     marginBottom: 6
+  },
+  taskSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 14,
+    marginBottom: 6
+  },
+  addTaskLink: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#2563EB'
   },
   emptyDayBox: {
     backgroundColor: '#FFFFFF',
@@ -482,37 +758,166 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: colors.primary
   },
-  artistItemCard: {
+  taskItemCard: {
     backgroundColor: '#FFFFFF',
     borderRadius: 6,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: '#DBEAFE',
     padding: 12,
     marginBottom: 8
   },
-  artistHeaderRow: {
+  taskHeaderRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 4
   },
-  artistTitleRow: {
+  taskTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6
   },
-  artistItemName: {
-    fontSize: 14,
+  taskDateTag: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#1E40AF'
+  },
+  taskDescText: {
+    fontSize: 13,
+    color: colors.textPrimary,
+    lineHeight: 18
+  },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'center',
+    padding: 16
+  },
+  modalCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: colors.border,
+    overflow: 'hidden'
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border
+  },
+  modalTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: colors.textPrimary
+  },
+  modalSubtitle: {
+    fontSize: 11,
+    color: colors.textSecondary,
+    marginTop: 2
+  },
+  optionsWrap: {
+    padding: 16,
+    gap: 10
+  },
+  optionsHint: {
+    fontSize: 12,
+    color: colors.textSecondary,
+    marginBottom: 2
+  },
+  optionCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 12,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#FFFFFF'
+  },
+  optionIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 6,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  optionTitle: {
+    fontSize: 13,
     fontWeight: '700',
     color: colors.textPrimary
   },
-  artistCategoryPill: {
-    backgroundColor: '#EFF6FF',
-    color: '#2563EB',
-    fontSize: 10,
+  optionDesc: {
+    fontSize: 11,
+    color: colors.textSecondary,
+    marginTop: 2
+  },
+  taskFormWrap: {
+    padding: 16
+  },
+  errorBox: {
+    backgroundColor: colors.primaryLight,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    padding: 8,
+    borderRadius: 6,
+    marginBottom: 10
+  },
+  errorText: {
+    fontSize: 12,
+    color: colors.primary,
+    fontWeight: '600'
+  },
+  fieldLabel: {
+    fontSize: 12,
     fontWeight: '700',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 3
+    color: colors.textPrimary,
+    marginBottom: 6
+  },
+  taskTextArea: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 6,
+    padding: 10,
+    minHeight: 96,
+    fontSize: 13,
+    color: colors.textPrimary,
+    backgroundColor: '#FFFFFF'
+  },
+  modalActionsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginTop: 14
+  },
+  secondaryBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  secondaryBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.textPrimary
+  },
+  primaryTaskBtn: {
+    flex: 1,
+    backgroundColor: '#2563EB',
+    paddingVertical: 10,
+    borderRadius: 6,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  primaryTaskBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#FFFFFF'
   }
 });

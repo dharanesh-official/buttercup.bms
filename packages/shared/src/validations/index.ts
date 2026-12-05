@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ContactEntry, EventFeedbackEntry } from '../types';
 
 /**
  * Normalizes artist category:
@@ -11,14 +12,107 @@ export function normalizeCategory(val: string): string {
 }
 
 /**
- * Normalizes city/location:
+ * Formats live City text while typing:
  * - Converts to uppercase
- * - Strips all non-alphabetical characters (letters only)
+ * - Keeps alphabetic letters and spaces between words (no leading/repeated spaces)
+ */
+export function formatCityInput(val: string): string {
+  if (!val) return '';
+  return val
+    .toUpperCase()
+    .replace(/[^A-Z ]/g, '')
+    .replace(/^\s+/, '')
+    .replace(/\s{2,}/g, ' ');
+}
+
+/**
+ * Normalizes city/location for storage and matching:
+ * - Converts to uppercase
+ * - Keeps alphabetic letters and single spaces between words, trimmed
  */
 export function normalizeCity(val: string): string {
   if (!val) return '';
-  return val.trim().toUpperCase().replace(/[^A-Z]/g, '');
+  return formatCityInput(val).trim();
 }
+
+/**
+ * Merges, normalizes, deduplicates, and alphabetically sorts city names.
+ */
+export function mergeCityNames(...lists: Array<Array<string | null | undefined>>): string[] {
+  const unique = new Set<string>();
+  for (const list of lists) {
+    for (const raw of list) {
+      const clean = normalizeCity(String(raw || ''));
+      if (clean) unique.add(clean);
+    }
+  }
+  return Array.from(unique).sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Dynamically filters and ranks city suggestions based on typed letters:
+ * - Prefix matches first (alphabetical), followed by substring matches (alphabetical).
+ */
+export function getCitySuggestions(savedCities: string[], input: string): string[] {
+  const unique = mergeCityNames(savedCities);
+  const q = normalizeCity(input);
+  if (!q) return unique;
+
+  const prefixMatches = unique.filter((c) => c.startsWith(q));
+  const substringMatches = unique.filter((c) => !c.startsWith(q) && c.includes(q));
+  return [...prefixMatches, ...substringMatches];
+}
+
+/**
+ * Checks whether a normalized city already exists in a saved cities list.
+ */
+export function hasSavedCity(savedCities: string[], input: string): boolean {
+  const q = normalizeCity(input);
+  if (!q) return false;
+  return mergeCityNames(savedCities).includes(q);
+}
+
+/**
+ * Resolves a contact list for Venues or Artists, falling back to legacy single-contact columns.
+ */
+export function getContactList(
+  contacts?: ContactEntry[] | null,
+  fallbackName?: string | null,
+  fallbackPhone?: string | null
+): ContactEntry[] {
+  if (Array.isArray(contacts) && contacts.length > 0) {
+    const valid = contacts
+      .map((c) => ({
+        name: String(c?.name || '').trim() || 'Primary',
+        phone: String(c?.phone || '').trim()
+      }))
+      .filter((c) => c.phone.length > 0);
+    if (valid.length > 0) return valid;
+  }
+  if (fallbackPhone && fallbackPhone.trim().length > 0) {
+    return [{ name: (fallbackName || '').trim() || 'Primary', phone: fallbackPhone.trim() }];
+  }
+  return [];
+}
+
+/**
+ * Checks if a Supabase/PostgREST error indicates a missing column (e.g., before migration runs).
+ */
+export function isMissingColumnError(err: any): boolean {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'PGRST204' ||
+    code === '42703' ||
+    msg.includes('schema cache') ||
+    (msg.includes('column') && msg.includes('does not exist'))
+  );
+}
+
+export const ContactEntrySchema = z.object({
+  name: z.string().trim().min(1, 'Contact name/label is required'),
+  phone: z.string().trim().min(7, 'Valid phone number is required').max(15, 'Phone number too long')
+});
 
 export const CategorySchema = z.string()
   .min(1, 'Category is required')
@@ -34,42 +128,175 @@ export const CitySchema = z.string()
   .transform((val) => val || null);
 
 export const ArtistSchema = z.object({
-  name: z.string().trim().min(1, 'Artist Name is required'),
-  phone: z.string().trim().min(7, 'Valid Phone Number is required').max(15, 'Phone number too long'),
   category: CategorySchema,
+  name: z.string().trim().min(1, 'Artist Name is required'),
+  phone: z.string().trim().optional().default(''),
+  contacts: z.array(ContactEntrySchema).optional().default([]),
   cost: z.coerce.number().min(0, 'Cost must be non-negative'),
-  city: z.string().trim().optional().nullable().transform((val) => (val ? normalizeCity(val) : null)),
-  booking_date: z.string().optional().nullable().transform((val) => val || null)
+  area: z.string().trim().optional().nullable().transform((val) => val || ''),
+  city: z.string().trim().min(1, 'City is required').transform(normalizeCity),
+  enquiry_date: z.string().optional().nullable().transform((val) => val || null)
+}).superRefine((data, ctx) => {
+  if (!data.city || data.city.trim().length < 1) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'City is required (alphabetic characters only)',
+      path: ['city']
+    });
+  }
+  const hasContacts = data.contacts && data.contacts.length > 0;
+  if (!hasContacts) {
+    if (!data.phone || data.phone.length < 7) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'At least one valid phone number is required',
+        path: ['contacts']
+      });
+    } else if (data.phone.length > 15) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Phone number too long',
+        path: ['contacts']
+      });
+    }
+  }
+}).transform((data) => {
+  const contacts = getContactList(data.contacts, 'Primary', data.phone);
+  return {
+    ...data,
+    contacts,
+    phone: contacts[0]?.phone || data.phone
+  };
 });
 
 export const VenueSchema = z.object({
   name: z.string().trim().min(1, 'Venue Name is required'),
-  contact_person: z.string().trim().min(1, 'Contact Person Name is required'),
-  mobile_number: z.string().trim().min(7, 'Valid Mobile Number is required').max(15, 'Mobile number too long'),
+  contact_person: z.string().trim().optional().default(''),
+  mobile_number: z.string().trim().optional().default(''),
+  contacts: z.array(ContactEntrySchema).optional().default([]),
   capacity: z.coerce.number().int().min(1, 'Capacity must be at least 1 person'),
   cost: z.coerce.number().min(0, 'Venue Cost must be non-negative'),
-  area: z.string().trim().min(1, 'Area is required'),
+  area: z.string().trim().optional().nullable().transform((val) => val || ''),
   city: z.string().trim().min(1, 'City is required').transform(normalizeCity),
   description: z.string().trim().optional().nullable().transform((val) => val || null),
   photo_url: z.string().optional().nullable().transform((val) => val || null)
+}).superRefine((data, ctx) => {
+  const hasContacts = data.contacts && data.contacts.length > 0;
+  if (!hasContacts) {
+    if (!data.contact_person || data.contact_person.trim().length < 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'At least one contact name/label is required',
+        path: ['contacts']
+      });
+    }
+    if (!data.mobile_number || data.mobile_number.trim().length < 7) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'At least one valid phone number is required',
+        path: ['contacts']
+      });
+    }
+  }
+}).transform((data) => {
+  const contacts = getContactList(data.contacts, data.contact_person, data.mobile_number);
+  return {
+    ...data,
+    contacts,
+    contact_person: contacts[0]?.name || data.contact_person || 'Primary',
+    mobile_number: contacts[0]?.phone || data.mobile_number
+  };
 });
 
 export const EventStatusSchema = z.enum(['Completed', 'Not Completed']);
+export const EventTypeSchema = z.enum(['CORPORATE', 'TICKETED']).default('CORPORATE');
 
 export const EventSchema = z.object({
-  name: z.string().trim().min(1, 'Event Name is required'),
-  customer_name: z.string().trim().min(1, 'Customer Name is required'),
-  customer_phone: z.string().trim().min(7, 'Valid Customer Phone is required').max(15, 'Phone number too long'),
+  event_type: EventTypeSchema,
+  name: z.string().trim().min(1, 'Event Title is required'),
+  customer_name: z.string().trim().optional().nullable().transform((val) => val || ''),
+  customer_phone: z.string().trim().optional().nullable().transform((val) => val || ''),
+  customer_contacts: z.array(ContactEntrySchema).optional().default([]),
   event_start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Start date must be in YYYY-MM-DD format'),
   event_end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'End date must be in YYYY-MM-DD format'),
   event_date: z.string().optional(),
-  location: z.string().trim().min(1, 'Event Location / City is required').transform((val) => normalizeCity(val) || val.toUpperCase()),
-  budget: z.coerce.number().min(0, 'Event Budget must be non-negative'),
-  description: z.string().trim().optional().nullable().transform((val) => val || null),
+  area: z.string().trim().optional().nullable().transform((val) => val || ''),
+  city: z.string().trim().optional().nullable().transform((val) => (val ? normalizeCity(val) : '')),
+  location: z.string().trim().optional().nullable().transform((val) => val || ''),
+  budget: z.preprocess(
+    (v) => (v === '' || v === null || v === undefined ? 0 : v),
+    z.coerce.number().min(0, 'Event Budget must be non-negative')
+  ),
+  self_feedback: z.string().trim().optional().nullable().transform((val) => val || null),
   status: EventStatusSchema.default('Not Completed')
-}).refine((data) => data.event_end_date >= data.event_start_date, {
-  message: 'Event End Date cannot be earlier than Event Start Date',
-  path: ['event_end_date']
+}).superRefine((data, ctx) => {
+  if (data.event_end_date < data.event_start_date) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Event End Date cannot be earlier than Event Start Date',
+      path: ['event_end_date']
+    });
+  }
+
+  if (!data.city || data.city.trim().length < 1) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'City is required',
+      path: ['city']
+    });
+  }
+
+  if (data.event_type === 'CORPORATE') {
+    if (!data.customer_name || data.customer_name.trim().length < 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Customer Name is required for Corporate Events',
+        path: ['customer_name']
+      });
+    }
+    const hasContacts = data.customer_contacts && data.customer_contacts.length > 0;
+    if (!hasContacts) {
+      if (!data.customer_phone || data.customer_phone.trim().length < 7) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'At least one valid Customer Phone is required for Corporate Events',
+          path: ['customer_contacts']
+        });
+      } else if (data.customer_phone.trim().length > 15) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Customer Phone number is too long',
+          path: ['customer_contacts']
+        });
+      }
+    }
+  } else if (data.event_type === 'TICKETED') {
+    if (!data.location || data.location.trim().length < 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Venue is required for Ticketed Events',
+        path: ['location']
+      });
+    }
+  }
+}).transform((data) => {
+  const customer_contacts = data.event_type === 'CORPORATE'
+    ? getContactList(data.customer_contacts, 'Primary', data.customer_phone)
+    : [];
+  const primaryPhone = customer_contacts[0]?.phone || data.customer_phone || '';
+  const computedLocation =
+    data.event_type === 'TICKETED'
+      ? data.location
+      : data.area
+        ? `${data.area}, ${data.city}`
+        : data.city;
+
+  return {
+    ...data,
+    customer_contacts,
+    customer_phone: primaryPhone,
+    location: computedLocation || data.city || ''
+  };
 });
 
 export const EventServiceSchema = z.object({
@@ -88,7 +315,7 @@ export const EventExpenseSchema = z.object({
   expense_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format'),
   description: z.string().trim().optional().nullable().transform((val) => val || null),
   expense_type: ExpenseTypeSchema,
-  service_id: z.string().uuid().optional().nullable().transform((val) => val || null),
+  service_id: z.string().optional().nullable().transform((val) => val || null),
   is_edited: z.boolean().optional().nullable().default(false)
 });
 
@@ -147,3 +374,110 @@ export const FinanceTransactionSchema = z.object({
   transaction_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format'),
   received_from: z.string().trim().optional().nullable().transform((val) => val || null)
 });
+
+export const CalendarTaskSchema = z.object({
+  task_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Task date must be in YYYY-MM-DD format'),
+  description: z.string().trim().min(1, 'Task description is required')
+});
+
+export const EventFeedbackEntrySchema = z.object({
+  title: z.string().trim().optional().nullable().transform((val) => val || null),
+  note: z.string().trim().min(1, 'Feedback note is required')
+});
+
+export const EVENT_FEEDBACK_LIST_PREFIX = '[FEEDBACK_LIST]';
+export const EVENT_FEEDBACK_FALLBACK_PREFIX = '[FEEDBACK] ';
+
+/**
+ * Parses event self-feedback from structured JSON list or legacy plain-text feedback.
+ */
+export function parseEventFeedbackList(
+  ev?: {
+    self_feedback?: string | null;
+    description?: string | null;
+    created_at?: string;
+    updated_at?: string;
+  } | null
+): EventFeedbackEntry[] {
+  if (!ev) return [];
+  let raw = '';
+  if (ev.self_feedback && ev.self_feedback.trim()) {
+    raw = ev.self_feedback.trim();
+  } else if (ev.description && ev.description.startsWith(EVENT_FEEDBACK_FALLBACK_PREFIX)) {
+    raw = ev.description.slice(EVENT_FEEDBACK_FALLBACK_PREFIX.length).trim();
+  }
+  if (!raw) return [];
+
+  const jsonPayload = raw.startsWith(EVENT_FEEDBACK_LIST_PREFIX)
+    ? raw.slice(EVENT_FEEDBACK_LIST_PREFIX.length).trim()
+    : raw.startsWith('[')
+      ? raw
+      : '';
+
+  if (jsonPayload) {
+    try {
+      const parsed = JSON.parse(jsonPayload);
+      if (Array.isArray(parsed)) {
+        const now = new Date().toISOString();
+        return parsed
+          .map((item, idx) => ({
+            id: String(item?.id || `fb_${idx + 1}`),
+            title: item?.title ? String(item.title).trim() : null,
+            note: String(item?.note || '').trim(),
+            created_at: String(item?.created_at || ev.created_at || now),
+            updated_at: String(item?.updated_at || ev.updated_at || now)
+          }))
+          .filter((item) => item.note.length > 0);
+      }
+    } catch {
+      // Fallback to treating raw string as a single legacy note
+    }
+  }
+
+  const timestamp = ev.updated_at || ev.created_at || new Date().toISOString();
+  return [
+    {
+      id: 'fb_legacy_1',
+      title: 'Event Feedback',
+      note: raw,
+      created_at: ev.created_at || timestamp,
+      updated_at: timestamp
+    }
+  ];
+}
+
+/**
+ * Serializes multiple event feedback entries into a portable string for Supabase TEXT columns.
+ */
+export function serializeEventFeedbackList(entries: EventFeedbackEntry[]): string | null {
+  const cleaned = entries
+    .map((item) => ({
+      id: item.id,
+      title: item.title ? item.title.trim() || null : null,
+      note: item.note.trim(),
+      created_at: item.created_at,
+      updated_at: item.updated_at
+    }))
+    .filter((item) => item.note.length > 0);
+
+  if (cleaned.length === 0) return null;
+  return `${EVENT_FEEDBACK_LIST_PREFIX}${JSON.stringify(cleaned)}`;
+}
+
+/**
+ * Formats an event's multiple feedback entries into readable multi-line text for previews and PDFs.
+ */
+export function formatEventFeedbackText(
+  ev?: {
+    self_feedback?: string | null;
+    description?: string | null;
+    created_at?: string;
+    updated_at?: string;
+  } | null
+): string {
+  const entries = parseEventFeedbackList(ev);
+  if (entries.length === 0) return '';
+  return entries
+    .map((item, idx) => `${idx + 1}. ${item.title ? `[${item.title}] ` : ''}${item.note}`)
+    .join('\n');
+}

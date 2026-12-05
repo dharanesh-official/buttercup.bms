@@ -17,7 +17,18 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { colors } from '../theme/colors';
 import { isLiveSupabase, supabase } from '../lib/supabase';
 import { mobileStore } from '../lib/mobileStore';
-import { Venue, VenueSchema, formatCurrencyINR, normalizeCity } from '@buttercup/shared';
+import {
+  Venue,
+  VenueSchema,
+  ContactEntry,
+  getContactList,
+  isMissingColumnError,
+  formatCurrencyINR,
+  normalizeCity,
+  mergeCityNames
+} from '@buttercup/shared';
+import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
+import { saveMobileCityName, useMobileSavedCities } from '../lib/cities';
 import {
   Building2,
   MapPin,
@@ -41,12 +52,11 @@ export const VenuesScreen: React.FC = () => {
 
   // Form fields
   const [name, setName] = useState('');
-  const [contactPerson, setContactPerson] = useState('');
-  const [mobileNumber, setMobileNumber] = useState('');
+  const [contacts, setContacts] = useState<ContactEntry[]>([{ name: '', phone: '' }]);
   const [capacity, setCapacity] = useState('');
   const [cost, setCost] = useState('');
   const [area, setArea] = useState('');
-  const [city, setCity] = useState('ERODE');
+  const [city, setCity] = useState('');
   const [description, setDescription] = useState('');
   const [photoUrl, setPhotoUrl] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
@@ -67,21 +77,30 @@ export const VenuesScreen: React.FC = () => {
     }
   });
 
+  const { data: savedCities = [] } = useMobileSavedCities();
+  const citySuggestionsList = mergeCityNames(savedCities, venues.map((v) => v.city));
+
   const saveMutation = useMutation({
     mutationFn: async () => {
+      const cleanedContacts = contacts
+        .map((c) => ({ name: c.name.trim(), phone: c.phone.trim() }))
+        .filter((c) => c.name || c.phone);
+
       const validated = VenueSchema.parse({
         name,
-        contact_person: contactPerson,
-        mobile_number: mobileNumber,
+        contact_person: cleanedContacts[0]?.name || '',
+        mobile_number: cleanedContacts[0]?.phone || '',
+        contacts: cleanedContacts,
         capacity: Number(capacity),
         cost: Number(cost),
-        area,
+        area: area || '',
         city: normalizeCity(city),
         description: description || null,
         photo_url: photoUrl || null
       });
 
       if (!isLiveSupabase) {
+        await saveMobileCityName(validated.city);
         mobileStore.saveVenue({
           id: editingVenue?.id,
           ...validated
@@ -89,26 +108,54 @@ export const VenuesScreen: React.FC = () => {
         return { success: true };
       }
 
+      await saveMobileCityName(validated.city);
+
       if (editingVenue?.id) {
         const { error } = await supabase
           .from('venues')
           .update({ ...validated, updated_at: new Date().toISOString() })
           .eq('id', editingVenue.id);
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            if (validated.contacts.length > 1) {
+              throw new Error('Please run supabase/upgrade_v2_features.sql in Supabase SQL Editor to store multiple contacts.');
+            }
+            const { contacts: _omit, ...legacyPayload } = validated;
+            const retry = await supabase
+              .from('venues')
+              .update({ ...legacyPayload, updated_at: new Date().toISOString() })
+              .eq('id', editingVenue.id);
+            if (retry.error) throw retry.error;
+          } else {
+            throw error;
+          }
+        }
       } else {
         const { error } = await supabase
           .from('venues')
           .insert([validated]);
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            if (validated.contacts.length > 1) {
+              throw new Error('Please run supabase/upgrade_v2_features.sql in Supabase SQL Editor to store multiple contacts.');
+            }
+            const { contacts: _omit, ...legacyPayload } = validated;
+            const retry = await supabase.from('venues').insert([legacyPayload]);
+            if (retry.error) throw retry.error;
+          } else {
+            throw error;
+          }
+        }
       }
       return { success: true };
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['mobile-venues'] });
+      queryClient.invalidateQueries({ queryKey: ['mobile-cities'] });
       closeModal();
     },
     onError: (err: any) => {
-      setFormError(err.message || 'Failed to save venue');
+      setFormError(err.errors?.[0]?.message || err.message || 'Failed to save venue');
     }
   });
 
@@ -133,12 +180,11 @@ export const VenuesScreen: React.FC = () => {
   const openAddModal = () => {
     setEditingVenue(null);
     setName('');
-    setContactPerson('');
-    setMobileNumber('');
+    setContacts([{ name: '', phone: '' }]);
     setCapacity('');
     setCost('');
     setArea('');
-    setCity('ERODE');
+    setCity('');
     setDescription('');
     setPhotoUrl('');
     setFormError(null);
@@ -148,16 +194,28 @@ export const VenuesScreen: React.FC = () => {
   const openEditModal = (v: Venue) => {
     setEditingVenue(v);
     setName(v.name);
-    setContactPerson(v.contact_person);
-    setMobileNumber(v.mobile_number);
+    const existing = getContactList(v.contacts, v.contact_person, v.mobile_number);
+    setContacts(existing.length > 0 ? existing : [{ name: '', phone: '' }]);
     setCapacity(String(v.capacity));
     setCost(String(v.cost));
-    setArea(v.area);
-    setCity(v.city);
+    setArea(v.area || '');
+    setCity(normalizeCity(v.city || ''));
     setDescription(v.description || '');
     setPhotoUrl(v.photo_url || '');
     setFormError(null);
     setIsModalOpen(true);
+  };
+
+  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
+    setContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
+  };
+
+  const addContactRow = () => {
+    setContacts((prev) => [...prev, { name: '', phone: '' }]);
+  };
+
+  const removeContactRow = (index: number) => {
+    setContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
   };
 
   const closeModal = () => {
@@ -176,11 +234,12 @@ export const VenuesScreen: React.FC = () => {
 
   const filteredVenues = venues.filter((v) => {
     const q = searchTerm.toLowerCase();
+    const venueContacts = getContactList(v.contacts, v.contact_person, v.mobile_number);
     return (
       v.name.toLowerCase().includes(q) ||
-      v.area.toLowerCase().includes(q) ||
+      (v.area || '').toLowerCase().includes(q) ||
       v.city.toLowerCase().includes(q) ||
-      v.contact_person.toLowerCase().includes(q)
+      venueContacts.some((c) => c.name.toLowerCase().includes(q) || c.phone.includes(searchTerm))
     );
   });
 
@@ -253,7 +312,7 @@ export const VenuesScreen: React.FC = () => {
                   <View style={styles.metaRow}>
                     <MapPin size={12} color={colors.textSecondary} />
                     <Text style={styles.metaText}>
-                      {item.area}, {item.city}
+                      {item.area ? `${item.area}, ` : ''}{item.city}
                     </Text>
                   </View>
                 </View>
@@ -302,15 +361,20 @@ export const VenuesScreen: React.FC = () => {
                 </View>
               </View>
 
-              {/* Contact Incharge with Universal Click-to-Call */}
-              <TouchableOpacity
-                style={styles.phonePill}
-                onPress={() => handleCall(item.mobile_number)}
-              >
-                <Phone size={13} color={colors.primary} />
-                <Text style={styles.phonePillLabel}>Incharge: {item.contact_person} • </Text>
-                <Text style={styles.phonePillNumber}>{item.mobile_number}</Text>
-              </TouchableOpacity>
+              {/* Contact Numbers with Universal Click-to-Call */}
+              <View style={{ gap: 6, marginBottom: 6 }}>
+                {getContactList(item.contacts, item.contact_person, item.mobile_number).map((c, idx) => (
+                  <TouchableOpacity
+                    key={idx}
+                    style={[styles.phonePill, { marginBottom: 0 }]}
+                    onPress={() => handleCall(c.phone)}
+                  >
+                    <Phone size={13} color={colors.primary} />
+                    <Text style={styles.phonePillLabel}>{c.name}: </Text>
+                    <Text style={styles.phonePillNumber}>{c.phone}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
 
               {/* Description (Optional) */}
               {item.description ? (
@@ -373,7 +437,7 @@ export const VenuesScreen: React.FC = () => {
               </View>
             ) : null}
 
-            <ScrollView style={styles.formScroll} showsVerticalScrollIndicator={false}>
+            <ScrollView style={styles.formScroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
               <View style={styles.formField}>
                 <Text style={styles.fieldLabel}>Venue Name *</Text>
                 <TextInput
@@ -385,24 +449,50 @@ export const VenuesScreen: React.FC = () => {
               </View>
 
               <View style={styles.formField}>
-                <Text style={styles.fieldLabel}>Incharge / Contact Person *</Text>
-                <TextInput
-                  style={styles.textInput}
-                  placeholder="e.g., M. Senthil Kumar"
-                  value={contactPerson}
-                  onChangeText={setContactPerson}
-                />
-              </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <Text style={[styles.fieldLabel, { marginBottom: 0 }]}>Contact Numbers *</Text>
+                  <TouchableOpacity
+                    onPress={addContactRow}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 2, paddingHorizontal: 6 }}
+                  >
+                    <Plus size={13} color={colors.primary} />
+                    <Text style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>Add Phone</Text>
+                  </TouchableOpacity>
+                </View>
 
-              <View style={styles.formField}>
-                <Text style={styles.fieldLabel}>Mobile Number *</Text>
-                <TextInput
-                  style={styles.textInput}
-                  placeholder="e.g., 9842712345"
-                  value={mobileNumber}
-                  onChangeText={setMobileNumber}
-                  keyboardType="phone-pad"
-                />
+                {contacts.map((contact, idx) => (
+                  <View
+                    key={idx}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      marginBottom: 8
+                    }}
+                  >
+                    <TextInput
+                      style={[styles.textInput, { flex: 1 }]}
+                      placeholder="Label (Primary/Office)"
+                      value={contact.name}
+                      onChangeText={(val) => handleContactChange(idx, 'name', val)}
+                    />
+                    <TextInput
+                      style={[styles.textInput, { flex: 1.2 }]}
+                      placeholder="Phone Number"
+                      value={contact.phone}
+                      onChangeText={(val) => handleContactChange(idx, 'phone', val)}
+                      keyboardType="phone-pad"
+                    />
+                    {contacts.length > 1 && (
+                      <TouchableOpacity
+                        onPress={() => removeContactRow(idx)}
+                        style={{ padding: 6 }}
+                      >
+                        <Trash2 size={15} color={colors.primary} />
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                ))}
               </View>
 
               <View style={styles.twoColRow}>
@@ -428,25 +518,24 @@ export const VenuesScreen: React.FC = () => {
                 </View>
               </View>
 
-              <View style={styles.twoColRow}>
-                <View style={[styles.formField, { flex: 1, marginRight: 8 }]}>
-                  <Text style={styles.fieldLabel}>Area *</Text>
-                  <TextInput
-                    style={styles.textInput}
-                    placeholder="e.g., Palayapalayam"
-                    value={area}
-                    onChangeText={setArea}
-                  />
-                </View>
-                <View style={[styles.formField, { flex: 1 }]}>
-                  <Text style={styles.fieldLabel}>City *</Text>
-                  <TextInput
-                    style={styles.textInput}
-                    placeholder="e.g., Erode"
-                    value={city}
-                    onChangeText={setCity}
-                  />
-                </View>
+              <View style={styles.formField}>
+                <Text style={styles.fieldLabel}>Area (Optional)</Text>
+                <TextInput
+                  style={styles.textInput}
+                  placeholder="e.g., Palayapalayam"
+                  value={area}
+                  onChangeText={setArea}
+                />
+              </View>
+
+              <View style={styles.formField}>
+                <CityAutocompleteInput
+                  value={city}
+                  onChange={setCity}
+                  cities={citySuggestionsList}
+                  label="City * (Auto-uppercase & auto-saved)"
+                  placeholder="e.g. ERODE"
+                />
               </View>
 
               <View style={styles.formField}>

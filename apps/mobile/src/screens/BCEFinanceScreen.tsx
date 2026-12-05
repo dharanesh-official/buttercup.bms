@@ -38,6 +38,7 @@ import {
   ArrowUp,
   ArrowDown
 } from 'lucide-react-native';
+import { DatePickerField } from '../components/DatePickerField';
 
 export const BCEFinanceScreen: React.FC = () => {
   const queryClient = useQueryClient();
@@ -506,12 +507,10 @@ export const BCEFinanceScreen: React.FC = () => {
                 placeholderTextColor="#94A3B8"
               />
 
-              <Text style={styles.fieldLabel}>Date (YYYY-MM-DD) *</Text>
-              <TextInput
-                style={styles.textInput}
+              <DatePickerField
+                label="Date *"
                 value={txDate}
-                onChangeText={setTxDate}
-                placeholderTextColor="#94A3B8"
+                onChange={setTxDate}
               />
 
               {txType === 'CASH_IN' && (

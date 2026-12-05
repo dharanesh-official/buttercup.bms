@@ -1,13 +1,16 @@
 import {
   Artist,
+  CalendarTask,
   Category,
+  City,
   EventExpense,
   EventRecord,
   EventService,
   Profile,
   SelfFeedback,
   Venue,
-  FinanceTransaction
+  FinanceTransaction,
+  normalizeCity
 } from '@buttercup/shared';
 
 // Initial Mock Seed Data for offline exploration
@@ -53,11 +56,18 @@ let categories: Category[] = [
   { id: 'c8', name: 'PHOTOGRAPHER', created_at: new Date().toISOString() }
 ];
 
+let cities: City[] = [
+  { id: 'city_1', name: 'ERODE', created_at: new Date().toISOString() },
+  { id: 'city_2', name: 'MUMBAI', created_at: new Date().toISOString() },
+  { id: 'city_3', name: 'PUNE', created_at: new Date().toISOString() },
+  { id: 'city_4', name: 'DELHI', created_at: new Date().toISOString() }
+];
+
 let artists: Artist[] = [
-  { id: 'a1', name: 'Aarav Sharma', phone: '9876543210', category: 'SINGER', cost: 15000, city: 'Mumbai', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
-  { id: 'a2', name: 'Rohan Verma', phone: '9823456789', category: 'DJ', cost: 12000, city: 'Pune', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
-  { id: 'a3', name: 'Priya Sen', phone: '9988776655', category: 'ANCHOR', cost: 8000, city: 'Mumbai', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
-  { id: 'a4', name: 'Vikram Malhotra', phone: '9123456780', category: 'MAGICIAN', cost: 10000, city: 'Delhi', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
+  { id: 'a1', name: 'Aarav Sharma', phone: '9876543210', category: 'SINGER', cost: 15000, city: 'MUMBAI', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+  { id: 'a2', name: 'Rohan Verma', phone: '9823456789', category: 'DJ', cost: 12000, city: 'PUNE', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+  { id: 'a3', name: 'Priya Sen', phone: '9988776655', category: 'ANCHOR', cost: 8000, city: 'MUMBAI', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+  { id: 'a4', name: 'Vikram Malhotra', phone: '9123456780', category: 'MAGICIAN', cost: 10000, city: 'DELHI', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
 ];
 
 let venues: Venue[] = [...SEED_VENUES];
@@ -71,6 +81,7 @@ let events: EventRecord[] = [
     event_date: new Date(Date.now() + 5 * 86400000).toISOString().split('T')[0],
     event_start_date: new Date(Date.now() + 5 * 86400000).toISOString().split('T')[0],
     event_end_date: new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0],
+    city: 'MUMBAI',
     location: 'The Grand Ballroom, Mumbai',
     budget: 150000,
     description: 'Full wedding management including decor, sound, and artist coordination.',
@@ -86,6 +97,7 @@ let events: EventRecord[] = [
     event_date: new Date(Date.now() + 12 * 86400000).toISOString().split('T')[0],
     event_start_date: new Date(Date.now() + 12 * 86400000).toISOString().split('T')[0],
     event_end_date: new Date(Date.now() + 13 * 86400000).toISOString().split('T')[0],
+    city: 'PUNE',
     location: 'JW Marriott, Pune',
     budget: 90000,
     description: 'Corporate celebration and award ceremony.',
@@ -111,6 +123,8 @@ let feedback: SelfFeedback[] = [
   { id: 'f1', title: 'Artist Negotiation Playbook', category: 'Artist Negotiation', description: 'Always bundle sound setup with the artist to negotiate a 10-15% package discount.', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
   { id: 'f2', title: 'Power Backup Rule', category: 'Logistics', description: 'Ensure secondary 62kVA generator is stationed 2 hours before prime time.', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
 ];
+
+let calendarTasks: CalendarTask[] = [];
 
 let bceTransactions: FinanceTransaction[] = [
   {
@@ -174,18 +188,33 @@ export const mobileStore = {
     }
   },
 
+  getCities: () => [...cities],
+  saveCity: (rawName: string): string | null => {
+    const clean = normalizeCity(rawName);
+    if (!clean) return null;
+    if (!cities.some(c => normalizeCity(c.name) === clean)) {
+      cities.push({ id: 'city_' + Date.now(), name: clean, created_at: new Date().toISOString() });
+    }
+    return clean;
+  },
+
   getArtists: () => [...artists],
   saveArtist: (artist: Partial<Artist>) => {
+    const cleanCity = normalizeCity(artist.city || '');
+    if (cleanCity) mobileStore.saveCity(cleanCity);
     if (artist.id) {
-      artists = artists.map(a => a.id === artist.id ? { ...a, ...artist, updated_at: new Date().toISOString() } as Artist : a);
+      artists = artists.map(a => a.id === artist.id ? { ...a, ...artist, city: cleanCity || a.city, updated_at: new Date().toISOString() } as Artist : a);
     } else {
       artists.unshift({
         id: 'a_' + Date.now(),
         name: artist.name!,
         phone: artist.phone!,
+        contacts: artist.contacts || [{ name: 'Primary', phone: artist.phone! }],
         category: artist.category!,
         cost: Number(artist.cost) || 0,
-        city: artist.city || null,
+        area: artist.area || '',
+        city: cleanCity,
+        enquiry_date: artist.enquiry_date || artist.booking_date || null,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       });
@@ -197,18 +226,21 @@ export const mobileStore = {
 
   getVenues: () => [...venues],
   saveVenue: (venue: Partial<Venue>) => {
+    const cleanCity = normalizeCity(venue.city || '');
+    if (cleanCity) mobileStore.saveCity(cleanCity);
     if (venue.id) {
-      venues = venues.map(v => v.id === venue.id ? { ...v, ...venue, updated_at: new Date().toISOString() } as Venue : v);
+      venues = venues.map(v => v.id === venue.id ? { ...v, ...venue, city: cleanCity || v.city, updated_at: new Date().toISOString() } as Venue : v);
     } else {
       venues.unshift({
         id: 'v_' + Date.now(),
         name: venue.name!,
         contact_person: venue.contact_person!,
         mobile_number: venue.mobile_number!,
+        contacts: venue.contacts || [{ name: venue.contact_person || 'Primary', phone: venue.mobile_number! }],
         capacity: Number(venue.capacity) || 0,
         cost: Number(venue.cost) || 0,
         area: venue.area || '',
-        city: venue.city || 'ERODE',
+        city: cleanCity || 'ERODE',
         description: venue.description || null,
         photo_url: venue.photo_url || null,
         created_at: new Date().toISOString(),
@@ -222,20 +254,27 @@ export const mobileStore = {
 
   getEvents: () => [...events],
   saveEvent: (ev: Partial<EventRecord>) => {
+    const cleanCity = normalizeCity(ev.city || '');
+    if (cleanCity) mobileStore.saveCity(cleanCity);
     if (ev.id) {
-      events = events.map(e => e.id === ev.id ? { ...e, ...ev, updated_at: new Date().toISOString() } as EventRecord : e);
+      events = events.map(e => e.id === ev.id ? { ...e, ...ev, city: cleanCity || e.city, updated_at: new Date().toISOString() } as EventRecord : e);
     } else {
       events.unshift({
         id: 'e_' + Date.now(),
+        event_type: ev.event_type || 'CORPORATE',
         name: ev.name!,
-        customer_name: ev.customer_name!,
-        customer_phone: ev.customer_phone!,
+        customer_name: ev.customer_name || '',
+        customer_phone: ev.customer_phone || '',
+        customer_contacts: ev.customer_contacts || (ev.customer_phone ? [{ name: 'Primary', phone: ev.customer_phone }] : []),
         event_date: ev.event_start_date || ev.event_date || new Date().toISOString().split('T')[0],
         event_start_date: ev.event_start_date || new Date().toISOString().split('T')[0],
         event_end_date: ev.event_end_date || new Date().toISOString().split('T')[0],
-        location: ev.location!,
+        area: ev.area || '',
+        city: cleanCity,
+        location: ev.location || '',
         budget: Number(ev.budget) || 0,
         description: ev.description || null,
+        self_feedback: ev.self_feedback || null,
         status: ev.status || 'Not Completed',
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
@@ -374,5 +413,32 @@ export const mobileStore = {
       details: details || null,
       created_at: new Date().toISOString()
     });
+  },
+
+  getCalendarTasks: () => [...calendarTasks],
+  saveCalendarTask: (task: { id?: string; task_date: string; description: string }): CalendarTask => {
+    if (task.id) {
+      let updated: CalendarTask | null = null;
+      calendarTasks = calendarTasks.map((t) => {
+        if (t.id === task.id) {
+          updated = { ...t, ...task, updated_at: new Date().toISOString() };
+          return updated;
+        }
+        return t;
+      });
+      if (updated) return updated;
+    }
+    const created: CalendarTask = {
+      id: 'ct_' + Date.now(),
+      task_date: task.task_date,
+      description: task.description,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    calendarTasks.push(created);
+    return created;
+  },
+  deleteCalendarTask: (id: string) => {
+    calendarTasks = calendarTasks.filter((t) => t.id !== id);
   }
 };

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   StyleSheet,
   Text,
@@ -19,8 +19,21 @@ import { mobileStore } from '../lib/mobileStore';
 import {
   EventRecord,
   EventSchema,
-  EventStatus,
+  EventType,
+  EventService,
+  EventExpense,
+  EventFeedbackEntry,
+  EventFeedbackEntrySchema,
+  EVENT_FEEDBACK_FALLBACK_PREFIX,
+  parseEventFeedbackList,
+  serializeEventFeedbackList,
+  formatEventFeedbackText,
+  Venue,
+  ContactEntry,
+  getContactList,
+  isMissingColumnError,
   normalizeCity,
+  mergeCityNames,
   formatCurrencyINR,
   calculateServicesSummary,
   calculateExpensesSummary,
@@ -29,30 +42,53 @@ import {
 import {
   Plus,
   Trash2,
+  Edit2,
   Search,
   X,
   Calendar,
   MapPin,
-  ChevronRight,
   Layers,
   CreditCard,
   FileText,
   Download,
-  Phone
+  MessageSquare,
+  Briefcase,
+  Ticket,
+  CheckCircle2,
+  Save
 } from 'lucide-react-native';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system';
+import { DatePickerField } from '../components/DatePickerField';
+import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
+import { saveMobileCityName, useMobileSavedCities } from '../lib/cities';
 
-export const EventsScreen: React.FC = () => {
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+interface EventsScreenProps {
+  prefilledCreateDate?: string | null;
+  onConsumePrefilledDate?: () => void;
+}
+
+export const EventsScreen: React.FC<EventsScreenProps> = ({
+  prefilledCreateDate,
+  onConsumePrefilledDate
+}) => {
   const queryClient = useQueryClient();
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
-  const [detailTab, setDetailTab] = useState<'overview' | 'services' | 'expenses' | 'reports'>('overview');
+  const [detailTab, setDetailTab] = useState<'overview' | 'services' | 'expenses' | 'feedback' | 'reports'>('overview');
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
 
   // Fetch Events live from Supabase
-  const { data: events = [], isLoading } = useQuery({
+  const { data: events = [] } = useQuery({
     queryKey: ['mobile-events'],
     queryFn: async () => {
       if (!isLiveSupabase) return mobileStore.getEvents();
@@ -64,6 +100,27 @@ export const EventsScreen: React.FC = () => {
       return (data || []) as EventRecord[];
     }
   });
+
+  // Fetch Venues for Ticketed Event venue quick-picks
+  const { data: venues = [] } = useQuery({
+    queryKey: ['mobile-venues'],
+    queryFn: async () => {
+      if (!isLiveSupabase) return mobileStore.getVenues();
+      const { data, error } = await supabase
+        .from('venues')
+        .select('*')
+        .order('name', { ascending: true });
+      if (error) return [];
+      return (data || []) as Venue[];
+    }
+  });
+
+  const { data: savedCities = [] } = useMobileSavedCities();
+  const citySuggestionsList = mergeCityNames(
+    savedCities,
+    events.map(e => e.city || (e.event_type !== 'TICKETED' ? (e.location?.includes(',') ? e.location.split(',').pop() : e.location) : '')),
+    venues.map(v => v.city)
+  );
 
   const selectedEvent = events.find(e => e.id === selectedEventId) || null;
 
@@ -78,7 +135,7 @@ export const EventsScreen: React.FC = () => {
         .select('*')
         .eq('event_id', selectedEventId);
       if (error) throw error;
-      return (data || []) as any[];
+      return (data || []) as EventService[];
     },
     enabled: !!selectedEventId
   });
@@ -94,53 +151,233 @@ export const EventsScreen: React.FC = () => {
         .select('*')
         .eq('event_id', selectedEventId);
       if (error) throw error;
-      return (data || []) as any[];
+      return (data || []) as EventExpense[];
     },
     enabled: !!selectedEventId
   });
 
-  // Add Event Modal
+  // Multi Self-Feedback state synced when opening/switching an event
+  const [editingFeedbackId, setEditingFeedbackId] = useState<string | null>(null);
+  const [feedbackTitle, setFeedbackTitle] = useState('');
+  const [feedbackNote, setFeedbackNote] = useState('');
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [feedbackSavedBanner, setFeedbackSavedBanner] = useState<string | null>(null);
+
+  const feedbackEntries = parseEventFeedbackList(selectedEvent);
+
+  useEffect(() => {
+    setEditingFeedbackId(null);
+    setFeedbackTitle('');
+    setFeedbackNote('');
+    setFeedbackError(null);
+    setFeedbackSavedBanner(null);
+  }, [selectedEventId]);
+
+  // Add / Edit Event Modal State
   const [modalVisible, setModalVisible] = useState(false);
+  const [editingEvent, setEditingEvent] = useState<EventRecord | null>(null);
+  const [eventType, setEventType] = useState<EventType>('CORPORATE');
   const [name, setName] = useState('');
   const [customerName, setCustomerName] = useState('');
-  const [customerPhone, setCustomerPhone] = useState('');
+  const [customerContacts, setCustomerContacts] = useState<ContactEntry[]>([{ name: 'Primary', phone: '' }]);
   const [eventStartDate, setEventStartDate] = useState(new Date().toISOString().split('T')[0]);
   const [eventEndDate, setEventEndDate] = useState(new Date().toISOString().split('T')[0]);
-  const [location, setLocation] = useState('');
+  const [venueNameInput, setVenueNameInput] = useState('');
+  const [area, setArea] = useState('');
+  const [city, setCity] = useState('');
   const [budget, setBudget] = useState('');
   const [isCompleted, setIsCompleted] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Service Modal inside Event Details
+  // Add / Edit Service Modal State (No Qty field)
   const [serviceModalVisible, setServiceModalVisible] = useState(false);
+  const [editingService, setEditingService] = useState<EventService | null>(null);
   const [serviceName, setServiceName] = useState('');
   const [costPrice, setCostPrice] = useState('');
   const [sellingPrice, setSellingPrice] = useState('');
-  const [quantity, setQuantity] = useState('1');
+  const [serviceError, setServiceError] = useState<string | null>(null);
 
-  // Expense Modal inside Event Details
+  // Add / Edit Expense Modal State (Select Service vs Custom)
   const [expenseModalVisible, setExpenseModalVisible] = useState(false);
+  const [editingExpense, setEditingExpense] = useState<EventExpense | null>(null);
+  const [expenseOption, setExpenseOption] = useState<'SERVICE_LINKED' | 'CUSTOM'>('SERVICE_LINKED');
+  const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
   const [expenseName, setExpenseName] = useState('');
   const [expenseAmount, setExpenseAmount] = useState('');
-  const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
+  const [expenseDate, setExpenseDate] = useState(new Date().toISOString().split('T')[0]);
+  const [expenseError, setExpenseError] = useState<string | null>(null);
+
+  // Open Create Event Modal
+  const openAddEventModalForDate = (targetDate?: string) => {
+    const effectiveDate = targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate)
+      ? targetDate
+      : new Date().toISOString().split('T')[0];
+    setEditingEvent(null);
+    setEventType('CORPORATE');
+    setName('');
+    setCustomerName('');
+    setCustomerContacts([{ name: 'Primary', phone: '' }]);
+    setEventStartDate(effectiveDate);
+    setEventEndDate(effectiveDate);
+    setVenueNameInput('');
+    setArea('');
+    setCity('');
+    setBudget('');
+    setIsCompleted(false);
+    setFormError(null);
+    setModalVisible(true);
+  };
+
+  const openAddEventModal = () => openAddEventModalForDate();
+
+  useEffect(() => {
+    if (prefilledCreateDate && /^\d{4}-\d{2}-\d{2}$/.test(prefilledCreateDate)) {
+      setSelectedEventId(null);
+      openAddEventModalForDate(prefilledCreateDate);
+      onConsumePrefilledDate?.();
+    }
+  }, [prefilledCreateDate]);
+
+  // Open Edit Event Modal (enables editing all area/city/venue, contacts, dates, type, etc.)
+  const openEditEventModal = (ev: EventRecord) => {
+    const evType = ev.event_type || 'CORPORATE';
+    setEditingEvent(ev);
+    setEventType(evType);
+    setName(ev.name);
+    setCustomerName(ev.customer_name || '');
+    const existingContacts = getContactList(ev.customer_contacts, 'Primary', ev.customer_phone);
+    setCustomerContacts(existingContacts.length > 0 ? existingContacts : [{ name: 'Primary', phone: '' }]);
+    setEventStartDate(ev.event_start_date || ev.event_date);
+    setEventEndDate(ev.event_end_date || ev.event_start_date || ev.event_date);
+    setVenueNameInput(evType === 'TICKETED' ? (ev.location || '') : '');
+    setArea(ev.area || '');
+    setCity(normalizeCity(ev.city || (evType !== 'TICKETED' ? (ev.location || '') : '')));
+    setBudget(ev.budget ? String(ev.budget) : '');
+    setIsCompleted(ev.status === 'Completed');
+    setFormError(null);
+    setModalVisible(true);
+  };
+
+  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
+    setCustomerContacts(prev => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
+  };
+
+  const addContactRow = () => {
+    setCustomerContacts(prev => [...prev, { name: '', phone: '' }]);
+  };
+
+  const removeContactRow = (index: number) => {
+    setCustomerContacts(prev => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
+  };
+
+  // Open Add Service Modal
+  const openAddServiceModal = () => {
+    setEditingService(null);
+    setServiceName('');
+    setCostPrice('');
+    setSellingPrice('');
+    setServiceError(null);
+    setServiceModalVisible(true);
+  };
+
+  // Open Edit Service Modal
+  const openEditServiceModal = (svc: EventService) => {
+    setEditingService(svc);
+    setServiceName(svc.service_name);
+    setCostPrice(String(svc.cost_price));
+    setSellingPrice(String(svc.selling_price));
+    setServiceError(null);
+    setServiceModalVisible(true);
+  };
+
+  // Open Add Expense Modal
+  const openAddExpenseModal = () => {
+    setEditingExpense(null);
+    const hasServices = services.length > 0;
+    setExpenseOption(hasServices ? 'SERVICE_LINKED' : 'CUSTOM');
+    if (hasServices) {
+      const first = services[0];
+      setSelectedServiceId(first.id);
+      setExpenseName(first.service_name);
+      setExpenseAmount(String(first.cost_price));
+    } else {
+      setSelectedServiceId(null);
+      setExpenseName('');
+      setExpenseAmount('');
+    }
+    setExpenseDate(new Date().toISOString().split('T')[0]);
+    setExpenseError(null);
+    setExpenseModalVisible(true);
+  };
+
+  // Open Edit Expense Modal
+  const openEditExpenseModal = (exp: EventExpense) => {
+    setEditingExpense(exp);
+    setExpenseOption(exp.expense_type);
+    setSelectedServiceId(exp.service_id || null);
+    setExpenseName(exp.expense_name);
+    setExpenseAmount(String(exp.expense_amount));
+    setExpenseDate(exp.expense_date || new Date().toISOString().split('T')[0]);
+    setExpenseError(null);
+    setExpenseModalVisible(true);
+  };
+
+  const handleSelectExpenseService = (svc: EventService) => {
+    setSelectedServiceId(svc.id);
+    setExpenseName(svc.service_name);
+    setExpenseAmount(String(svc.cost_price));
+  };
 
   const saveEventMutation = useMutation({
     mutationFn: async (validated: any) => {
+      await saveMobileCityName(validated.city);
       if (!isLiveSupabase) {
-        mobileStore.saveEvent(validated);
+        mobileStore.saveEvent({
+          id: editingEvent?.id,
+          ...validated
+        });
         return;
       }
-      const { error } = await supabase.from('events').insert([validated]);
-      if (error) throw error;
+      if (editingEvent?.id) {
+        const { error } = await supabase
+          .from('events')
+          .update({ ...validated, updated_at: new Date().toISOString() })
+          .eq('id', editingEvent.id);
+        if (error) {
+          if (isMissingColumnError(error)) {
+            if (validated.customer_contacts.length > 1) {
+              throw new Error('Please run supabase/upgrade_v3_area_city_contacts.sql in Supabase SQL Editor to store multiple customer phone numbers.');
+            }
+            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, ...legacyPayload } = validated;
+            const retry = await supabase
+              .from('events')
+              .update({ ...legacyPayload, updated_at: new Date().toISOString() })
+              .eq('id', editingEvent.id);
+            if (retry.error) throw retry.error;
+          } else {
+            throw error;
+          }
+        }
+      } else {
+        const { error } = await supabase.from('events').insert([validated]);
+        if (error) {
+          if (isMissingColumnError(error)) {
+            if (validated.customer_contacts.length > 1) {
+              throw new Error('Please run supabase/upgrade_v3_area_city_contacts.sql in Supabase SQL Editor to store multiple customer phone numbers.');
+            }
+            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, ...legacyPayload } = validated;
+            const retry = await supabase.from('events').insert([legacyPayload]);
+            if (retry.error) throw retry.error;
+          } else {
+            throw error;
+          }
+        }
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries();
       setModalVisible(false);
-      setName('');
-      setCustomerName('');
-      setCustomerPhone('');
-      setLocation('');
-      setBudget('');
+      setEditingEvent(null);
       setFormError(null);
     },
     onError: (err: any) => {
@@ -163,41 +400,202 @@ export const EventsScreen: React.FC = () => {
     }
   });
 
-  const addServiceMutation = useMutation({
+  const saveServiceMutation = useMutation({
     mutationFn: async (svc: any) => {
       if (!isLiveSupabase) {
-        mobileStore.saveService(svc);
+        mobileStore.saveService({
+          id: editingService?.id,
+          ...svc
+        });
         return;
       }
-      const { error } = await supabase.from('event_services').insert([svc]);
-      if (error) throw error;
+      if (editingService?.id) {
+        const { error } = await supabase
+          .from('event_services')
+          .update({
+            service_name: svc.service_name,
+            cost_price: svc.cost_price,
+            selling_price: svc.selling_price,
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', editingService.id);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from('event_services').insert([svc]);
+        if (error) throw error;
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries();
+      setEditingService(null);
       setServiceName('');
       setCostPrice('');
       setSellingPrice('');
+      setServiceError(null);
       setServiceModalVisible(false);
+    },
+    onError: (err: any) => {
+      setServiceError(err.message || 'Failed to save service');
     }
   });
 
-  const addExpenseMutation = useMutation({
+  const saveExpenseMutation = useMutation({
     mutationFn: async (exp: any) => {
       if (!isLiveSupabase) {
-        mobileStore.saveExpense(exp);
+        mobileStore.saveExpense({
+          id: editingExpense?.id,
+          ...exp
+        });
         return;
       }
-      const { error } = await supabase.from('event_expenses').insert([exp]);
-      if (error) throw error;
+      if (editingExpense?.id) {
+        const { error } = await supabase
+          .from('event_expenses')
+          .update({
+            expense_name: exp.expense_name,
+            expense_amount: exp.expense_amount,
+            expense_date: exp.expense_date,
+            expense_type: exp.expense_type,
+            service_id: exp.service_id,
+            is_edited: true,
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', editingExpense.id);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from('event_expenses').insert([exp]);
+        if (error) throw error;
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries();
+      setEditingExpense(null);
       setExpenseName('');
       setExpenseAmount('');
       setSelectedServiceId(null);
+      setExpenseError(null);
       setExpenseModalVisible(false);
+    },
+    onError: (err: any) => {
+      setExpenseError(err.message || 'Failed to save expense');
     }
   });
+
+  const persistFeedbackListMutation = useMutation({
+    mutationFn: async ({ nextList, successLabel }: { nextList: EventFeedbackEntry[]; successLabel: string }) => {
+      if (!selectedEvent) throw new Error('No event selected');
+      const serialized = serializeEventFeedbackList(nextList);
+      if (!isLiveSupabase) {
+        mobileStore.saveEvent({ id: selectedEvent.id, self_feedback: serialized });
+        return successLabel;
+      }
+
+      const { data, error } = await supabase
+        .from('events')
+        .update({ self_feedback: serialized, updated_at: new Date().toISOString() })
+        .eq('id', selectedEvent.id)
+        .select('id')
+        .maybeSingle();
+
+      if (error) {
+        if (isMissingColumnError(error)) {
+          const fallbackVal = serialized ? `${EVENT_FEEDBACK_FALLBACK_PREFIX}${serialized}` : null;
+          const retry = await supabase
+            .from('events')
+            .update({ description: fallbackVal, updated_at: new Date().toISOString() })
+            .eq('id', selectedEvent.id)
+            .select('id')
+            .maybeSingle();
+          if (retry.error) throw retry.error;
+          if (!retry.data) {
+            throw new Error('Could not update event record. Please refresh and verify permissions.');
+          }
+        } else {
+          throw error;
+        }
+      } else if (!data) {
+        throw new Error('Could not update event record. Please refresh and verify permissions.');
+      }
+
+      return successLabel;
+    },
+    onSuccess: (successLabel) => {
+      queryClient.invalidateQueries();
+      setEditingFeedbackId(null);
+      setFeedbackTitle('');
+      setFeedbackNote('');
+      setFeedbackError(null);
+      setFeedbackSavedBanner(successLabel);
+      setTimeout(() => setFeedbackSavedBanner(null), 2500);
+    },
+    onError: (err: any) => {
+      const msg = err?.errors?.[0]?.message || err?.message || 'Failed to save self-feedback';
+      setFeedbackError(msg);
+      Alert.alert('Error', msg);
+    }
+  });
+
+  const handleSaveFeedbackEntry = () => {
+    setFeedbackError(null);
+    try {
+      const validated = EventFeedbackEntrySchema.parse({
+        title: feedbackTitle,
+        note: feedbackNote
+      });
+      const now = new Date().toISOString();
+      let nextList: EventFeedbackEntry[];
+      let successLabel: string;
+
+      if (editingFeedbackId) {
+        nextList = feedbackEntries.map((item) =>
+          item.id === editingFeedbackId
+            ? { ...item, title: validated.title, note: validated.note, updated_at: now }
+            : item
+        );
+        successLabel = 'Feedback updated';
+      } else {
+        const newEntry: EventFeedbackEntry = {
+          id: 'fb_' + Date.now(),
+          title: validated.title,
+          note: validated.note,
+          created_at: now,
+          updated_at: now
+        };
+        nextList = [...feedbackEntries, newEntry];
+        successLabel = 'Feedback added';
+      }
+
+      persistFeedbackListMutation.mutate({ nextList, successLabel });
+    } catch (err: any) {
+      setFeedbackError(err?.errors?.[0]?.message || err?.message || 'Please enter feedback details');
+    }
+  };
+
+  const handleEditFeedbackItem = (item: EventFeedbackEntry) => {
+    setEditingFeedbackId(item.id);
+    setFeedbackTitle(item.title || '');
+    setFeedbackNote(item.note);
+    setFeedbackError(null);
+  };
+
+  const handleDeleteFeedbackItem = (feedbackId: string) => {
+    Alert.alert('Delete Feedback', 'Remove this feedback entry?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          const nextList = feedbackEntries.filter((item) => item.id !== feedbackId);
+          if (editingFeedbackId === feedbackId) {
+            setEditingFeedbackId(null);
+            setFeedbackTitle('');
+            setFeedbackNote('');
+          }
+          persistFeedbackListMutation.mutate({ nextList, successLabel: 'Feedback deleted' });
+        }
+      }
+    ]);
+  };
 
   const deleteServiceMutation = useMutation({
     mutationFn: async (serviceId: string) => {
@@ -243,15 +641,24 @@ export const EventsScreen: React.FC = () => {
 
   const handleSaveEvent = () => {
     try {
+      const effectiveEndDate = eventType === 'TICKETED' ? eventStartDate : eventEndDate;
+      const cleanedContacts = customerContacts
+        .map(c => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
+        .filter(c => c.phone.length > 0);
+
       const validated = EventSchema.parse({
+        event_type: eventType,
         name,
-        customer_name: customerName,
-        customer_phone: customerPhone,
+        customer_name: eventType === 'CORPORATE' ? customerName : '',
+        customer_phone: eventType === 'CORPORATE' ? (cleanedContacts[0]?.phone || '') : '',
+        customer_contacts: eventType === 'CORPORATE' ? cleanedContacts : [],
         event_start_date: eventStartDate,
-        event_end_date: eventEndDate,
+        event_end_date: effectiveEndDate,
         event_date: eventStartDate,
-        location,
-        budget: Number(budget),
+        area: area.trim(),
+        city: city.trim(),
+        location: eventType === 'TICKETED' ? venueNameInput.trim() : '',
+        budget: budget.trim() === '' ? 0 : Number(budget),
         status: isCompleted ? 'Completed' : 'Not Completed'
       });
       saveEventMutation.mutate(validated);
@@ -273,26 +680,38 @@ export const EventsScreen: React.FC = () => {
     ]);
   };
 
-  const handleAddService = () => {
-    if (!serviceName || !costPrice || !sellingPrice || !selectedEvent) return;
-    addServiceMutation.mutate({
+  const handleSaveService = () => {
+    if (!selectedEvent) return;
+    if (!serviceName.trim() || costPrice === '' || sellingPrice === '') {
+      setServiceError('Please enter service name, cost price, and selling price.');
+      return;
+    }
+    saveServiceMutation.mutate({
       event_id: selectedEvent.id,
-      service_name: serviceName,
+      service_name: serviceName.trim(),
       cost_price: Number(costPrice),
       selling_price: Number(sellingPrice),
-      quantity: Number(quantity) || 1
+      quantity: 1
     });
   };
 
-  const handleAddExpense = () => {
-    if (!expenseName || !expenseAmount || !selectedEvent) return;
-    addExpenseMutation.mutate({
+  const handleSaveExpense = () => {
+    if (!selectedEvent) return;
+    if (!expenseName.trim() || expenseAmount === '') {
+      setExpenseError('Please enter expense name and actual amount.');
+      return;
+    }
+    if (expenseOption === 'SERVICE_LINKED' && !selectedServiceId) {
+      setExpenseError('Please select a service or switch to Custom Expense.');
+      return;
+    }
+    saveExpenseMutation.mutate({
       event_id: selectedEvent.id,
-      expense_name: expenseName,
+      expense_name: expenseName.trim(),
       expense_amount: Number(expenseAmount),
-      expense_date: new Date().toISOString().split('T')[0],
-      expense_type: selectedServiceId ? 'SERVICE_LINKED' : 'CUSTOM',
-      service_id: selectedServiceId
+      expense_date: expenseDate || new Date().toISOString().split('T')[0],
+      expense_type: expenseOption,
+      service_id: expenseOption === 'SERVICE_LINKED' ? selectedServiceId : null
     });
   };
 
@@ -303,11 +722,18 @@ export const EventsScreen: React.FC = () => {
     ? calculateEventFinancials(selectedEvent.budget, services, expenses)
     : null;
 
-  const filteredEvents = events.filter(e =>
-    e.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    e.customer_name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    e.location.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const filteredEvents = events.filter(e => {
+    const q = searchTerm.toLowerCase();
+    const contacts = getContactList(e.customer_contacts, 'Primary', e.customer_phone);
+    return (
+      e.name.toLowerCase().includes(q) ||
+      (e.customer_name || '').toLowerCase().includes(q) ||
+      contacts.some(c => c.name.toLowerCase().includes(q) || c.phone.includes(searchTerm)) ||
+      (e.area || '').toLowerCase().includes(q) ||
+      (e.city || '').toLowerCase().includes(q) ||
+      (e.location || '').toLowerCase().includes(q)
+    );
+  });
 
   const handleDownloadPdf = async () => {
     if (!selectedEvent || !financials) return;
@@ -315,23 +741,25 @@ export const EventsScreen: React.FC = () => {
       setIsGeneratingPdf(true);
 
       const servicesHtml = services.length > 0
-        ? services.map(s => `
+        ? services.map(s => {
+          const margin = (s.selling_price - s.cost_price) * (s.quantity || 1);
+          return `
           <tr>
-            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; font-weight: bold;">${s.service_name}</td>
-            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; text-align: center;">${s.quantity}</td>
-            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; text-align: right;">${formatCurrencyINR(s.cost_price * s.quantity)}</td>
-            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; text-align: right;">${formatCurrencyINR(s.selling_price * s.quantity)}</td>
+            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; font-weight: bold;">${escapeHtml(s.service_name)}</td>
+            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; text-align: right;">${formatCurrencyINR(s.cost_price * (s.quantity || 1))}</td>
+            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; text-align: right;">${formatCurrencyINR(s.selling_price * (s.quantity || 1))}</td>
             <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; text-align: right; color: #059669; font-weight: bold;">
-              ${formatCurrencyINR((s.selling_price - s.cost_price) * s.quantity)}
+              ${formatCurrencyINR(margin)}
             </td>
           </tr>
-        `).join('')
-        : `<tr><td colspan="5" style="padding: 12px; text-align: center; color: #6B7280;">No services added</td></tr>`;
+        `;
+        }).join('')
+        : `<tr><td colspan="4" style="padding: 12px; text-align: center; color: #6B7280;">No services added</td></tr>`;
 
       const expensesHtml = expenses.length > 0
         ? expenses.map(x => `
           <tr>
-            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; font-weight: bold;">${x.expense_name}</td>
+            <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; font-weight: bold;">${escapeHtml(x.expense_name)}</td>
             <td style="padding: 8px; border-bottom: 1px solid #E5E7EB; text-align: center;">
               <span style="background: #FEF3C7; color: #D97706; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: bold;">
                 ${x.expense_type}
@@ -343,6 +771,24 @@ export const EventsScreen: React.FC = () => {
           </tr>
         `).join('')
         : `<tr><td colspan="3" style="padding: 12px; text-align: center; color: #6B7280;">No actual expenses recorded</td></tr>`;
+
+      const savedFeedback = formatEventFeedbackText(selectedEvent);
+      const customerContactsList = getContactList(
+        selectedEvent.customer_contacts,
+        'Primary',
+        selectedEvent.customer_phone
+      );
+      const customerPhonesHtml = customerContactsList.length > 0
+        ? `<strong>Phones:</strong> ${customerContactsList.map(c => `${escapeHtml(c.name)}: ${escapeHtml(c.phone)}`).join(', ')}<br/>`
+        : '';
+      const eventCityDisplay = selectedEvent.city || (selectedEvent.event_type !== 'TICKETED' ? selectedEvent.location : '') || '—';
+      const eventAreaDisplay = selectedEvent.area || '';
+      const eventDateLabel =
+        selectedEvent.event_start_date &&
+        selectedEvent.event_end_date &&
+        selectedEvent.event_start_date !== selectedEvent.event_end_date
+          ? `${selectedEvent.event_start_date} to ${selectedEvent.event_end_date}`
+          : selectedEvent.event_start_date || selectedEvent.event_date;
 
       const html = `
         <!DOCTYPE html>
@@ -360,6 +806,7 @@ export const EventsScreen: React.FC = () => {
             th { background-color: #F8F9FA; padding: 8px; border-bottom: 2px solid #E5E7EB; text-align: left; font-weight: bold; color: #4B5563; }
             .highlight-row { background-color: #FEF2F2; font-weight: bold; color: #991B1B; }
             .profit-row { background-color: ${financials.finalEventProfit >= 0 ? '#F0FDF4' : '#FEF2F2'}; font-weight: bold; color: ${financials.finalEventProfit >= 0 ? '#166534' : '#991B1B'}; }
+            .feedback-box { border: 1px solid #E5E7EB; background-color: #F8FAFC; border-radius: 6px; padding: 12px; font-size: 12px; line-height: 1.55; color: #1F2937; white-space: pre-wrap; }
             .footer-note { margin-top: 28px; text-align: center; font-size: 10px; color: #9CA3AF; border-top: 1px solid #E5E7EB; padding-top: 12px; }
           </style>
         </head>
@@ -371,15 +818,17 @@ export const EventsScreen: React.FC = () => {
 
           <div class="info-grid">
             <div>
-              <strong>Event:</strong> ${selectedEvent.name}<br/>
-              <strong>Date:</strong> ${selectedEvent.event_start_date || selectedEvent.event_date}<br/>
-              <strong>Location:</strong> ${selectedEvent.location}<br/>
-              <strong>Status:</strong> ${selectedEvent.status}
+              <strong>Event:</strong> ${escapeHtml(selectedEvent.name)}<br/>
+              <strong>Type:</strong> ${selectedEvent.event_type === 'TICKETED' ? 'Ticketed Event' : 'Corporate Event'}<br/>
+              <strong>Date:</strong> ${escapeHtml(eventDateLabel)}<br/>
+              ${selectedEvent.event_type === 'TICKETED' && selectedEvent.location ? `<strong>Venue:</strong> ${escapeHtml(selectedEvent.location)}<br/>` : ''}
+              ${eventAreaDisplay ? `<strong>Area:</strong> ${escapeHtml(eventAreaDisplay)}<br/>` : ''}
+              <strong>City:</strong> ${escapeHtml(eventCityDisplay)}
             </div>
             <div style="text-align: right;">
-              <strong>Client Name:</strong> ${selectedEvent.customer_name || 'N/A'}<br/>
-              <strong>Phone:</strong> ${selectedEvent.customer_phone || 'N/A'}<br/>
-              <strong>Generated:</strong> ${new Date().toLocaleDateString('en-IN')}<br/>
+              ${selectedEvent.customer_name ? `<strong>Client Name:</strong> ${escapeHtml(selectedEvent.customer_name)}<br/>` : ''}
+              ${customerPhonesHtml}
+              <strong>Status:</strong> ${escapeHtml(selectedEvent.status)}<br/>
               <strong>Agreed Budget:</strong> ${formatCurrencyINR(financials.eventBudget)}
             </div>
           </div>
@@ -389,9 +838,8 @@ export const EventsScreen: React.FC = () => {
             <thead>
               <tr>
                 <th>Service Name</th>
-                <th style="text-align: center;">Qty</th>
-                <th style="text-align: right;">Total Cost</th>
-                <th style="text-align: right;">Total Selling</th>
+                <th style="text-align: right;">Cost Price</th>
+                <th style="text-align: right;">Selling Price</th>
                 <th style="text-align: right;">Estimated Margin</th>
               </tr>
             </thead>
@@ -452,6 +900,9 @@ export const EventsScreen: React.FC = () => {
             </tbody>
           </table>
 
+          <div class="section-title">4. Self-Feedback</div>
+          <div class="feedback-box">${savedFeedback ? escapeHtml(savedFeedback) : 'No self-feedback recorded for this event.'}</div>
+
           <div class="footer-note">
             Buttercup Events Business Management System · Statement Generated on ${new Date().toLocaleString('en-IN')}
           </div>
@@ -461,7 +912,6 @@ export const EventsScreen: React.FC = () => {
 
       const { uri: tempUri } = await Print.printToFileAsync({ html });
 
-      // Naming requirement: filename must be the event name _report
       const safeEventName = (selectedEvent.name || 'event')
         .trim()
         .toLowerCase()
@@ -499,13 +949,13 @@ export const EventsScreen: React.FC = () => {
           <Search size={16} color={colors.textSecondary} />
           <TextInput
             style={styles.searchInput}
-            placeholder="Search events, clients..."
+            placeholder="Search events, clients, venues..."
             value={searchTerm}
             onChangeText={setSearchTerm}
             placeholderTextColor={colors.textMuted}
           />
         </View>
-        <TouchableOpacity style={styles.addButton} onPress={() => setModalVisible(true)}>
+        <TouchableOpacity style={styles.addButton} onPress={openAddEventModal}>
           <Plus size={16} color="#FFFFFF" />
           <Text style={styles.addButtonText}>New</Text>
         </TouchableOpacity>
@@ -516,44 +966,108 @@ export const EventsScreen: React.FC = () => {
         data={filteredEvents}
         keyExtractor={item => item.id}
         contentContainerStyle={styles.listContent}
-        renderItem={({ item }) => (
-          <TouchableOpacity
-            style={styles.eventCard}
-            onPress={() => setSelectedEventId(item.id)}
-          >
-            <View style={styles.cardHeader}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.eventName}>{item.name}</Text>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                  <Text style={styles.customerText}>{item.customer_name}</Text>
-                  {item.customer_phone ? (
-                    <TouchableOpacity
-                      onPress={() => Linking.openURL(`tel:${item.customer_phone}`)}
-                      activeOpacity={0.7}
+        ListEmptyComponent={
+          <View style={[styles.emptyCard, { marginTop: 20 }]}>
+            <Calendar size={28} color={colors.textMuted} />
+            <Text style={styles.emptyCardText}>No events found</Text>
+          </View>
+        }
+        renderItem={({ item }) => {
+          const isTicketed = item.event_type === 'TICKETED';
+          return (
+            <TouchableOpacity
+              style={styles.eventCard}
+              onPress={() => {
+                setDetailTab('overview');
+                setSelectedEventId(item.id);
+              }}
+              activeOpacity={0.8}
+            >
+              <View style={styles.cardHeader}>
+                <View style={{ flex: 1 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <Text style={styles.eventName}>{item.name}</Text>
+                    <View
+                      style={[
+                        styles.typeBadgeMini,
+                        { backgroundColor: isTicketed ? '#F3E8FF' : '#EFF6FF' }
+                      ]}
                     >
-                      <Text style={[styles.customerText, { color: colors.primary, fontWeight: '700' }]}>
-                        ({item.customer_phone})
+                      <Text
+                        style={[
+                          styles.typeBadgeMiniText,
+                          { color: isTicketed ? '#7C3AED' : '#2563EB' }
+                        ]}
+                      >
+                        {isTicketed ? 'Ticketed' : 'Corporate'}
                       </Text>
-                    </TouchableOpacity>
+                    </View>
+                  </View>
+
+                  {item.customer_name ? (
+                    <View style={{ marginTop: 2, gap: 2 }}>
+                      <Text style={styles.customerText}>{item.customer_name}</Text>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                        {getContactList(item.customer_contacts, 'Primary', item.customer_phone).map((c, idx) => (
+                          <TouchableOpacity
+                            key={idx}
+                            onPress={() => Linking.openURL(`tel:${c.phone}`)}
+                            activeOpacity={0.7}
+                          >
+                            <Text style={[styles.customerText, { color: colors.primary, fontWeight: '700' }]}>
+                              {c.name}: {c.phone}
+                            </Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    </View>
                   ) : null}
                 </View>
-              </View>
-              <View style={styles.statusBadge}>
-                <Text style={styles.statusText}>{item.status}</Text>
-              </View>
-            </View>
 
-            <View style={styles.cardFooter}>
-              <View style={styles.footerRow}>
-                <Calendar size={13} color={colors.primary} />
-                <Text style={styles.metaText}>{item.event_date}</Text>
-                <MapPin size={13} color={colors.textSecondary} style={{ marginLeft: 8 }} />
-                <Text style={styles.metaText}>{item.location}</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <View
+                    style={[
+                      styles.statusBadge,
+                      item.status === 'Completed' && { backgroundColor: '#ECFDF5' }
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.statusText,
+                        item.status === 'Completed' && { color: colors.success }
+                      ]}
+                    >
+                      {item.status}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.cardEditBtn}
+                    onPress={() => openEditEventModal(item)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Edit2 size={14} color={colors.textSecondary} />
+                  </TouchableOpacity>
+                </View>
               </View>
-              <Text style={styles.budgetText}>{formatCurrencyINR(item.budget)}</Text>
-            </View>
-          </TouchableOpacity>
-        )}
+
+              <View style={styles.cardFooter}>
+                <View style={[styles.footerRow, { flex: 1 }]}>
+                  <Calendar size={13} color={colors.primary} />
+                  <Text style={styles.metaText}>{item.event_start_date || item.event_date}</Text>
+                  {item.location ? (
+                    <>
+                      <MapPin size={13} color={colors.textSecondary} style={{ marginLeft: 8 }} />
+                      <Text style={[styles.metaText, { flex: 1 }]} numberOfLines={1}>
+                        {item.location}
+                      </Text>
+                    </>
+                  ) : null}
+                </View>
+                <Text style={styles.budgetText}>{formatCurrencyINR(item.budget)}</Text>
+              </View>
+            </TouchableOpacity>
+          );
+        }}
       />
 
       {/* Event Details Sheet */}
@@ -562,27 +1076,42 @@ export const EventsScreen: React.FC = () => {
           <View style={styles.detailContainer}>
             <View style={styles.detailHeader}>
               <View style={{ flex: 1 }}>
-                <Text style={styles.detailTitle}>{selectedEvent.name}</Text>
-                <Text style={styles.detailSubtitle}>
-                  {selectedEvent.event_date} · {selectedEvent.location}
+                <Text style={styles.detailTitle} numberOfLines={1}>{selectedEvent.name}</Text>
+                <Text style={styles.detailSubtitle} numberOfLines={1}>
+                  {selectedEvent.event_start_date || selectedEvent.event_date}
+                  {selectedEvent.location ? ` · ${selectedEvent.location}` : ''}
                 </Text>
-                {selectedEvent.customer_name && (
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
-                    <Text style={{ fontSize: 12, color: colors.textSecondary }}>Customer: {selectedEvent.customer_name}</Text>
-                    {selectedEvent.customer_phone ? (
-                      <TouchableOpacity
-                        onPress={() => Linking.openURL(`tel:${selectedEvent.customer_phone}`)}
-                        activeOpacity={0.7}
-                      >
-                        <Text style={{ fontSize: 12, color: colors.primary, fontWeight: '700' }}>
-                          📞 {selectedEvent.customer_phone}
-                        </Text>
-                      </TouchableOpacity>
-                    ) : null}
+                {selectedEvent.customer_name ? (
+                  <View style={{ marginTop: 4, gap: 2 }}>
+                    <Text style={{ fontSize: 12, color: colors.textSecondary }}>
+                      {selectedEvent.customer_name}
+                    </Text>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                      {getContactList(selectedEvent.customer_contacts, 'Primary', selectedEvent.customer_phone).map((c, idx) => (
+                        <TouchableOpacity
+                          key={idx}
+                          onPress={() => Linking.openURL(`tel:${c.phone}`)}
+                          activeOpacity={0.7}
+                        >
+                          <Text style={{ fontSize: 12, color: colors.primary, fontWeight: '700' }}>
+                            📞 {c.name}: {c.phone}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
                   </View>
-                )}
+                ) : null}
               </View>
+
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <TouchableOpacity
+                  style={styles.headerEditButton}
+                  onPress={() => openEditEventModal(selectedEvent)}
+                  activeOpacity={0.7}
+                >
+                  <Edit2 size={14} color={colors.textPrimary} />
+                </TouchableOpacity>
+
                 <TouchableOpacity
                   style={styles.headerPdfButton}
                   onPress={handleDownloadPdf}
@@ -605,35 +1134,41 @@ export const EventsScreen: React.FC = () => {
               </View>
             </View>
 
-            {/* 4 Navigation Tabs */}
+            {/* 5 Navigation Tabs (Self-Feedback right before Reports & PDF) */}
             <View style={styles.detailTabBar}>
-              {[
-                { key: 'overview', label: 'Overview', icon: FileText },
-                { key: 'services', label: `Services (${services.length})`, icon: Layers },
-                { key: 'expenses', label: `Expenses (${expenses.length})`, icon: CreditCard },
-                { key: 'reports', label: 'Reports & PDF', icon: Download }
-              ].map((tab) => {
-                const isActive = detailTab === tab.key;
-                return (
-                  <TouchableOpacity
-                    key={tab.key}
-                    style={[styles.detailTabItem, isActive && styles.detailTabItemActive]}
-                    onPress={() => setDetailTab(tab.key as any)}
-                    activeOpacity={0.7}
-                  >
-                    <tab.icon size={14} color={isActive ? colors.primary : '#64748B'} />
-                    <Text style={[styles.detailTabLabel, isActive && styles.detailTabLabelActive]}>
-                      {tab.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.detailTabScroll}
+              >
+                {[
+                  { key: 'overview', label: 'Overview', icon: FileText },
+                  { key: 'services', label: `Services (${services.length})`, icon: Layers },
+                  { key: 'expenses', label: `Expenses (${expenses.length})`, icon: CreditCard },
+                  { key: 'feedback', label: `Self-Feedback (${feedbackEntries.length})`, icon: MessageSquare },
+                  { key: 'reports', label: 'Reports & PDF', icon: Download }
+                ].map((tab) => {
+                  const isActive = detailTab === tab.key;
+                  return (
+                    <TouchableOpacity
+                      key={tab.key}
+                      style={[styles.detailTabItem, isActive && styles.detailTabItemActive]}
+                      onPress={() => setDetailTab(tab.key as any)}
+                      activeOpacity={0.7}
+                    >
+                      <tab.icon size={14} color={isActive ? colors.primary : '#64748B'} />
+                      <Text style={[styles.detailTabLabel, isActive && styles.detailTabLabelActive]}>
+                        {tab.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
             </View>
 
             {/* TAB 1: OVERVIEW */}
             {detailTab === 'overview' && (
               <ScrollView contentContainerStyle={{ padding: 14, gap: 12 }}>
-                {/* 4 Financial KPI Cards (2x2 Grid) */}
                 <View style={styles.kpiGrid}>
                   <View style={styles.kpiTile}>
                     <Text style={styles.kpiSub}>AGREED BUDGET</Text>
@@ -663,41 +1198,57 @@ export const EventsScreen: React.FC = () => {
                   </View>
                 </View>
 
-                {/* Event Brief & Logistics Card */}
+                {/* Event & Client/Venue Info Card */}
                 <View style={styles.detailCard}>
-                  <Text style={styles.sectionHeaderTitle}>EVENT BRIEF & LOGISTICS</Text>
-                  <Text style={styles.briefText}>
-                    {selectedEvent.description || 'No additional notes provided for this event.'}
-                  </Text>
-                </View>
-
-                {/* Client & Venue Information Card */}
-                <View style={styles.detailCard}>
-                  <Text style={styles.sectionHeaderTitle}>CLIENT & VENUE INFORMATION</Text>
-                  <View style={{ gap: 8, marginTop: 10 }}>
+                  <Text style={styles.sectionHeaderTitle}>EVENT INFORMATION</Text>
+                  <View style={{ gap: 8, marginTop: 8 }}>
                     <View style={styles.infoRow}>
-                      <Text style={styles.infoLabel}>Customer Name:</Text>
-                      <Text style={styles.infoVal}>{selectedEvent.customer_name || 'N/A'}</Text>
+                      <Text style={styles.infoLabel}>Event Type:</Text>
+                      <Text style={styles.infoVal}>
+                        {selectedEvent.event_type === 'TICKETED' ? 'Ticketed Event' : 'Corporate Event'}
+                      </Text>
                     </View>
-                    <View style={styles.infoRow}>
-                      <Text style={styles.infoLabel}>Phone Number:</Text>
-                      {selectedEvent.customer_phone ? (
-                        <TouchableOpacity onPress={() => Linking.openURL(`tel:${selectedEvent.customer_phone}`)}>
+                    {selectedEvent.customer_name ? (
+                      <View style={styles.infoRow}>
+                        <Text style={styles.infoLabel}>Customer Name:</Text>
+                        <Text style={styles.infoVal}>{selectedEvent.customer_name}</Text>
+                      </View>
+                    ) : null}
+                    {getContactList(selectedEvent.customer_contacts, 'Primary', selectedEvent.customer_phone).map((c, idx) => (
+                      <View key={idx} style={styles.infoRow}>
+                        <Text style={styles.infoLabel}>Phone ({c.name}):</Text>
+                        <TouchableOpacity onPress={() => Linking.openURL(`tel:${c.phone}`)}>
                           <Text style={[styles.infoVal, { color: colors.primary, fontWeight: '700' }]}>
-                            📞 {selectedEvent.customer_phone}
+                            📞 {c.phone}
                           </Text>
                         </TouchableOpacity>
-                      ) : (
-                        <Text style={styles.infoVal}>N/A</Text>
-                      )}
+                      </View>
+                    ))}
+                    {selectedEvent.event_type === 'TICKETED' && selectedEvent.location ? (
+                      <View style={styles.infoRow}>
+                        <Text style={styles.infoLabel}>Venue:</Text>
+                        <Text style={styles.infoVal}>{selectedEvent.location}</Text>
+                      </View>
+                    ) : null}
+                    <View style={styles.infoRow}>
+                      <Text style={styles.infoLabel}>Area:</Text>
+                      <Text style={styles.infoVal}>{selectedEvent.area || '—'}</Text>
                     </View>
                     <View style={styles.infoRow}>
-                      <Text style={styles.infoLabel}>Location / Venue:</Text>
-                      <Text style={styles.infoVal}>{selectedEvent.location}</Text>
+                      <Text style={styles.infoLabel}>City:</Text>
+                      <Text style={styles.infoVal}>
+                        {selectedEvent.city || (selectedEvent.event_type !== 'TICKETED' ? selectedEvent.location : '') || '—'}
+                      </Text>
                     </View>
                     <View style={styles.infoRow}>
                       <Text style={styles.infoLabel}>Event Date:</Text>
-                      <Text style={styles.infoVal}>{selectedEvent.event_date}</Text>
+                      <Text style={styles.infoVal}>
+                        {selectedEvent.event_start_date &&
+                        selectedEvent.event_end_date &&
+                        selectedEvent.event_start_date !== selectedEvent.event_end_date
+                          ? `${selectedEvent.event_start_date} → ${selectedEvent.event_end_date}`
+                          : selectedEvent.event_start_date || selectedEvent.event_date}
+                      </Text>
                     </View>
                     <View style={styles.infoRow}>
                       <Text style={styles.infoLabel}>Current Status:</Text>
@@ -718,7 +1269,7 @@ export const EventsScreen: React.FC = () => {
                     })}
                   >
                     <Text style={[styles.actionBtnText, { color: colors.textPrimary }]}>
-                      Mark as {selectedEvent.status === 'Completed' ? 'Pending' : 'Completed'}
+                      Mark {selectedEvent.status === 'Completed' ? 'Pending' : 'Completed'}
                     </Text>
                   </TouchableOpacity>
 
@@ -733,10 +1284,9 @@ export const EventsScreen: React.FC = () => {
               </ScrollView>
             )}
 
-            {/* TAB 2: SERVICES */}
+            {/* TAB 2: SERVICES (No Qty, Edit Service available) */}
             {detailTab === 'services' && (
               <ScrollView contentContainerStyle={{ padding: 14, gap: 12 }}>
-                {/* Services KPI Summary Bar */}
                 <View style={styles.serviceSummaryStrip}>
                   <View style={styles.summaryStripCol}>
                     <Text style={styles.stripLabel}>Total Est. Cost</Text>
@@ -754,7 +1304,6 @@ export const EventsScreen: React.FC = () => {
                   </View>
                 </View>
 
-                {/* Header with Add Button */}
                 <View style={styles.sectionHeader}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                     <Text style={styles.sectionTitle}>Services List</Text>
@@ -762,10 +1311,7 @@ export const EventsScreen: React.FC = () => {
                       <Text style={styles.countBadgeText}>{services.length}</Text>
                     </View>
                   </View>
-                  <TouchableOpacity
-                    style={styles.smallAddButton}
-                    onPress={() => setServiceModalVisible(true)}
-                  >
+                  <TouchableOpacity style={styles.smallAddButton} onPress={openAddServiceModal}>
                     <Plus size={13} color="#FFFFFF" />
                     <Text style={styles.smallAddText}>Add Service</Text>
                   </TouchableOpacity>
@@ -780,8 +1326,8 @@ export const EventsScreen: React.FC = () => {
                 ) : (
                   <View style={{ gap: 8 }}>
                     {services.map(s => {
-                      const totalCost = s.cost_price * s.quantity;
-                      const totalSelling = s.selling_price * s.quantity;
+                      const totalCost = s.cost_price * (s.quantity || 1);
+                      const totalSelling = s.selling_price * (s.quantity || 1);
                       const margin = totalSelling - totalCost;
 
                       return (
@@ -791,22 +1337,25 @@ export const EventsScreen: React.FC = () => {
                               <Layers size={18} color="#C62828" />
                             </View>
                             <View style={{ flex: 1 }}>
-                              <View style={styles.itemTitleRow}>
-                                <Text style={styles.itemCardTitle}>{s.service_name}</Text>
-                                <View style={styles.qtyBadge}>
-                                  <Text style={styles.qtyBadgeText}>Qty: {s.quantity}</Text>
-                                </View>
-                              </View>
+                              <Text style={styles.itemCardTitle}>{s.service_name}</Text>
                               <Text style={styles.itemMetaText}>
                                 Cost: {formatCurrencyINR(totalCost)} · Selling: {formatCurrencyINR(totalSelling)}
                               </Text>
                             </View>
-                            <TouchableOpacity
-                              style={styles.deleteIconButton}
-                              onPress={() => deleteServiceMutation.mutate(s.id)}
-                            >
-                              <Trash2 size={15} color={colors.primary} />
-                            </TouchableOpacity>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <TouchableOpacity
+                                style={styles.editIconButton}
+                                onPress={() => openEditServiceModal(s)}
+                              >
+                                <Edit2 size={14} color={colors.textSecondary} />
+                              </TouchableOpacity>
+                              <TouchableOpacity
+                                style={styles.deleteIconButton}
+                                onPress={() => deleteServiceMutation.mutate(s.id)}
+                              >
+                                <Trash2 size={14} color={colors.primary} />
+                              </TouchableOpacity>
+                            </View>
                           </View>
 
                           <View style={styles.itemCardFooter}>
@@ -826,10 +1375,9 @@ export const EventsScreen: React.FC = () => {
               </ScrollView>
             )}
 
-            {/* TAB 3: EXPENSES */}
+            {/* TAB 3: EXPENSES (Select Service + Custom + Edit) */}
             {detailTab === 'expenses' && (
               <ScrollView contentContainerStyle={{ padding: 14, gap: 12 }}>
-                {/* Expenses KPI Summary Bar */}
                 <View style={styles.serviceSummaryStrip}>
                   <View style={styles.summaryStripCol}>
                     <Text style={styles.stripLabel}>Total Spent</Text>
@@ -847,7 +1395,6 @@ export const EventsScreen: React.FC = () => {
                   </View>
                 </View>
 
-                {/* Header with Add Button */}
                 <View style={styles.sectionHeader}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                     <Text style={styles.sectionTitle}>Actual Expenses List</Text>
@@ -855,10 +1402,7 @@ export const EventsScreen: React.FC = () => {
                       <Text style={styles.countBadgeText}>{expenses.length}</Text>
                     </View>
                   </View>
-                  <TouchableOpacity
-                    style={styles.smallAddButton}
-                    onPress={() => setExpenseModalVisible(true)}
-                  >
+                  <TouchableOpacity style={styles.smallAddButton} onPress={openAddExpenseModal}>
                     <Plus size={13} color="#FFFFFF" />
                     <Text style={styles.smallAddText}>Add Expense</Text>
                   </TouchableOpacity>
@@ -880,21 +1424,34 @@ export const EventsScreen: React.FC = () => {
                           </View>
                           <View style={{ flex: 1 }}>
                             <View style={styles.itemTitleRow}>
-                              <Text style={styles.itemCardTitle}>{x.expense_name}</Text>
+                              <Text style={styles.itemCardTitle} numberOfLines={1}>{x.expense_name}</Text>
                               <View style={styles.typeBadge}>
-                                <Text style={styles.typeBadgeText}>{x.expense_type}</Text>
+                                <Text style={styles.typeBadgeText}>
+                                  {x.expense_type === 'SERVICE_LINKED' ? 'Service' : 'Custom'}
+                                </Text>
                               </View>
                             </View>
-                            <Text style={[styles.expenseAmountText, { color: colors.primary }]}>
-                              {formatCurrencyINR(x.expense_amount)}
-                            </Text>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2 }}>
+                              <Text style={[styles.expenseAmountText, { color: colors.primary }]}>
+                                {formatCurrencyINR(x.expense_amount)}
+                              </Text>
+                              <Text style={styles.itemMetaText}>· {x.expense_date}</Text>
+                            </View>
                           </View>
-                          <TouchableOpacity
-                            style={styles.deleteIconButton}
-                            onPress={() => deleteExpenseMutation.mutate(x.id)}
-                          >
-                            <Trash2 size={15} color={colors.primary} />
-                          </TouchableOpacity>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <TouchableOpacity
+                              style={styles.editIconButton}
+                              onPress={() => openEditExpenseModal(x)}
+                            >
+                              <Edit2 size={14} color={colors.textSecondary} />
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              style={styles.deleteIconButton}
+                              onPress={() => deleteExpenseMutation.mutate(x.id)}
+                            >
+                              <Trash2 size={14} color={colors.primary} />
+                            </TouchableOpacity>
+                          </View>
                         </View>
                       </View>
                     ))}
@@ -903,10 +1460,165 @@ export const EventsScreen: React.FC = () => {
               </ScrollView>
             )}
 
-            {/* TAB 4: REPORTS & PDF */}
+            {/* TAB 4: SELF-FEEDBACK (Before Report Generation - Multi-entry + Edit) */}
+            {detailTab === 'feedback' && (
+              <ScrollView contentContainerStyle={{ padding: 14, gap: 12 }} keyboardShouldPersistTaps="handled">
+                <View style={styles.detailCard}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <Text style={styles.sectionHeaderTitle}>
+                      {editingFeedbackId ? 'EDIT SELF-FEEDBACK' : 'ADD SELF-FEEDBACK'}
+                    </Text>
+                    {feedbackSavedBanner ? (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#ECFDF5', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 10 }}>
+                        <CheckCircle2 size={12} color={colors.success} />
+                        <Text style={{ fontSize: 10, fontWeight: '700', color: colors.success }}>{feedbackSavedBanner}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  <Text style={{ fontSize: 11, color: colors.textSecondary, marginBottom: 8 }}>
+                    Add multiple notes, client reviews, or vendor feedback for this event. All entries are included at the end of the PDF report.
+                  </Text>
+
+                  {feedbackError ? (
+                    <View style={styles.errorBox}>
+                      <Text style={styles.errorText}>{feedbackError}</Text>
+                    </View>
+                  ) : null}
+
+                  <Text style={styles.inputLabel}>Topic / Title (Optional)</Text>
+                  <TextInput
+                    style={[styles.input, { marginBottom: 8 }]}
+                    placeholder="e.g., Client Feedback, Vendor Notes"
+                    placeholderTextColor={colors.textMuted}
+                    value={feedbackTitle}
+                    onChangeText={setFeedbackTitle}
+                  />
+
+                  <Text style={[styles.inputLabel, { marginTop: 2 }]}>Feedback Details *</Text>
+                  <TextInput
+                    style={[styles.feedbackTextArea, { minHeight: 95 }]}
+                    multiline
+                    numberOfLines={4}
+                    placeholder="Write self-feedback, client review, vendor notes..."
+                    placeholderTextColor={colors.textMuted}
+                    value={feedbackNote}
+                    onChangeText={setFeedbackNote}
+                    textAlignVertical="top"
+                  />
+
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                    {editingFeedbackId ? (
+                      <TouchableOpacity
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 10,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          justifyContent: 'center',
+                          alignItems: 'center'
+                        }}
+                        onPress={() => {
+                          setEditingFeedbackId(null);
+                          setFeedbackTitle('');
+                          setFeedbackNote('');
+                          setFeedbackError(null);
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, fontWeight: '600', color: colors.textPrimary }}>Cancel</Text>
+                      </TouchableOpacity>
+                    ) : null}
+
+                    <TouchableOpacity
+                      style={[
+                        styles.saveButton,
+                        { flex: 1, marginTop: 0, flexDirection: 'row', justifyContent: 'center', gap: 6 },
+                        persistFeedbackListMutation.isPending && { opacity: 0.6 }
+                      ]}
+                      onPress={handleSaveFeedbackEntry}
+                      disabled={persistFeedbackListMutation.isPending}
+                    >
+                      {editingFeedbackId ? <Save size={15} color="#FFFFFF" /> : <Plus size={15} color="#FFFFFF" />}
+                      <Text style={styles.saveButtonText}>
+                        {persistFeedbackListMutation.isPending
+                          ? 'Saving...'
+                          : editingFeedbackId
+                            ? 'Update Feedback'
+                            : 'Add Feedback'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+
+                {/* Saved Multiple Feedback Entries List */}
+                <View style={styles.detailCard}>
+                  <Text style={[styles.sectionHeaderTitle, { marginBottom: 8 }]}>
+                    RECORDED FEEDBACKS ({feedbackEntries.length})
+                  </Text>
+
+                  {feedbackEntries.length === 0 ? (
+                    <Text style={{ fontSize: 12, color: colors.textSecondary, textAlign: 'center', paddingVertical: 14 }}>
+                      No self-feedback recorded yet. Use the form above to add one or more entries.
+                    </Text>
+                  ) : (
+                    <View style={{ gap: 8 }}>
+                      {feedbackEntries.map((item, idx) => (
+                        <View
+                          key={item.id}
+                          style={{
+                            padding: 10,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: editingFeedbackId === item.id ? colors.primary : colors.border,
+                            backgroundColor: editingFeedbackId === item.id ? colors.primaryLight : '#F9FAFB'
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                              <View style={{ backgroundColor: colors.primaryLight, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
+                                <Text style={{ fontSize: 10, fontWeight: '800', color: colors.primary }}>#{idx + 1}</Text>
+                              </View>
+                              <Text style={{ fontSize: 12, fontWeight: '700', color: colors.textPrimary, flex: 1 }} numberOfLines={1}>
+                                {item.title || 'General Feedback'}
+                              </Text>
+                            </View>
+
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                              <TouchableOpacity
+                                onPress={() => handleEditFeedbackItem(item)}
+                                style={{ flexDirection: 'row', alignItems: 'center', gap: 3, padding: 4 }}
+                              >
+                                <Edit2 size={13} color={colors.textSecondary} />
+                                <Text style={{ fontSize: 11, fontWeight: '600', color: colors.textSecondary }}>Edit</Text>
+                              </TouchableOpacity>
+                              <TouchableOpacity
+                                onPress={() => handleDeleteFeedbackItem(item.id)}
+                                disabled={persistFeedbackListMutation.isPending}
+                                style={{ padding: 4 }}
+                              >
+                                <Trash2 size={14} color={colors.primary} />
+                              </TouchableOpacity>
+                            </View>
+                          </View>
+
+                          <Text style={{ fontSize: 12, color: colors.textPrimary, lineHeight: 18 }}>
+                            {item.note}
+                          </Text>
+                          <Text style={{ fontSize: 10, color: colors.textMuted, marginTop: 4 }}>
+                            {new Date(item.updated_at || item.created_at).toLocaleString()}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  )}
+                </View>
+              </ScrollView>
+            )}
+
+            {/* TAB 5: REPORTS & PDF */}
             {detailTab === 'reports' && (
               <ScrollView contentContainerStyle={{ padding: 14, gap: 14 }}>
-                {/* Financial Statement Breakdown Table Card */}
                 <View style={styles.detailCard}>
                   <View style={styles.statementHeader}>
                     <Text style={styles.statementTitle}>PROFIT & LOSS STATEMENT</Text>
@@ -952,7 +1664,6 @@ export const EventsScreen: React.FC = () => {
                   </View>
                 </View>
 
-                {/* Download PDF Action Button */}
                 <TouchableOpacity
                   style={[styles.downloadPdfBtn, isGeneratingPdf && { opacity: 0.7 }]}
                   onPress={handleDownloadPdf}
@@ -969,7 +1680,6 @@ export const EventsScreen: React.FC = () => {
                   )}
                 </TouchableOpacity>
 
-                {/* PDF Statement Notice Card */}
                 <View style={styles.pdfCard}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
                     <View style={styles.pdfIconCircle}>
@@ -978,7 +1688,7 @@ export const EventsScreen: React.FC = () => {
                     <View style={{ flex: 1 }}>
                       <Text style={styles.pdfCardTitle}>PDF Statement Ready</Text>
                       <Text style={styles.pdfCardSub}>
-                        File: {(selectedEvent.name || 'event').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_')}_report.pdf
+                        File: {(selectedEvent.name || 'event').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_').replace(/_+/g, '_')}_report.pdf
                       </Text>
                     </View>
                   </View>
@@ -989,12 +1699,14 @@ export const EventsScreen: React.FC = () => {
         </Modal>
       )}
 
-      {/* Add Event Modal */}
+      {/* Add / Edit Event Modal */}
       <Modal visible={modalVisible} animationType="slide" transparent>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>New Event</Text>
+              <Text style={styles.modalTitle}>
+                {editingEvent ? 'Edit Event' : 'New Event'}
+              </Text>
               <TouchableOpacity onPress={() => setModalVisible(false)}>
                 <X size={20} color={colors.textPrimary} />
               </TouchableOpacity>
@@ -1006,47 +1718,232 @@ export const EventsScreen: React.FC = () => {
               </View>
             )}
 
-            <ScrollView>
-              <Text style={styles.inputLabel}>Event Name *</Text>
-              <TextInput style={styles.input} placeholder="e.g. Deshmukh Wedding" value={name} onChangeText={setName} />
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              {/* Event Type Selector */}
+              <Text style={styles.inputLabel}>Event Type *</Text>
+              <View style={{ flexDirection: 'row', gap: 8, marginBottom: 4 }}>
+                <TouchableOpacity
+                  style={[
+                    styles.eventTypeBtn,
+                    eventType === 'CORPORATE' && styles.eventTypeBtnActive
+                  ]}
+                  onPress={() => setEventType('CORPORATE')}
+                >
+                  <Briefcase size={14} color={eventType === 'CORPORATE' ? colors.primary : colors.textSecondary} />
+                  <Text
+                    style={[
+                      styles.eventTypeBtnText,
+                      eventType === 'CORPORATE' && styles.eventTypeBtnTextActive
+                    ]}
+                  >
+                    Corporate Event
+                  </Text>
+                </TouchableOpacity>
 
-              <Text style={styles.inputLabel}>Customer Name *</Text>
-              <TextInput style={styles.input} placeholder="e.g. Ananya" value={customerName} onChangeText={setCustomerName} />
+                <TouchableOpacity
+                  style={[
+                    styles.eventTypeBtn,
+                    eventType === 'TICKETED' && styles.eventTypeBtnActive
+                  ]}
+                  onPress={() => setEventType('TICKETED')}
+                >
+                  <Ticket size={14} color={eventType === 'TICKETED' ? colors.primary : colors.textSecondary} />
+                  <Text
+                    style={[
+                      styles.eventTypeBtnText,
+                      eventType === 'TICKETED' && styles.eventTypeBtnTextActive
+                    ]}
+                  >
+                    Ticketed Event
+                  </Text>
+                </TouchableOpacity>
+              </View>
 
-              <Text style={styles.inputLabel}>Customer Phone *</Text>
-              <TextInput style={styles.input} placeholder="9871122334" keyboardType="phone-pad" value={customerPhone} onChangeText={setCustomerPhone} />
+              {eventType === 'CORPORATE' ? (
+                <>
+                  <Text style={styles.inputLabel}>Event Name *</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="e.g. Deshmukh Wedding"
+                    value={name}
+                    onChangeText={setName}
+                  />
 
-              <Text style={styles.inputLabel}>Event Start Date (YYYY-MM-DD) *</Text>
-              <TextInput style={styles.input} value={eventStartDate} onChangeText={setEventStartDate} />
+                  <Text style={styles.inputLabel}>Customer Name *</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="e.g. Ananya"
+                    value={customerName}
+                    onChangeText={setCustomerName}
+                  />
 
-              <Text style={styles.inputLabel}>Event End Date (YYYY-MM-DD) *</Text>
-              <TextInput style={styles.input} value={eventEndDate} onChangeText={setEventEndDate} />
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, marginBottom: 4 }}>
+                    <Text style={[styles.inputLabel, { marginTop: 0, marginBottom: 0 }]}>Customer Phone Numbers *</Text>
+                    <TouchableOpacity
+                      onPress={addContactRow}
+                      style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 2, paddingHorizontal: 6 }}
+                    >
+                      <Plus size={13} color={colors.primary} />
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>Add Phone</Text>
+                    </TouchableOpacity>
+                  </View>
 
-              <Text style={styles.inputLabel}>Location / Venue * (Alphabets only, uppercase)</Text>
-              <TextInput
-                style={styles.input}
-                placeholder="e.g. MUMBAI"
-                autoCapitalize="characters"
-                value={location}
-                onChangeText={(text) => setLocation(normalizeCity(text))}
-              />
+                  {customerContacts.map((c, idx) => (
+                    <View key={idx} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                      <TextInput
+                        style={[styles.input, { flex: 1, marginTop: 0 }]}
+                        placeholder="Label (Primary/Office)"
+                        value={c.name}
+                        onChangeText={val => handleContactChange(idx, 'name', val)}
+                      />
+                      <TextInput
+                        style={[styles.input, { flex: 1.2, marginTop: 0 }]}
+                        placeholder="Phone Number"
+                        keyboardType="phone-pad"
+                        value={c.phone}
+                        onChangeText={val => handleContactChange(idx, 'phone', val)}
+                      />
+                      {customerContacts.length > 1 && (
+                        <TouchableOpacity onPress={() => removeContactRow(idx)} style={{ padding: 6 }}>
+                          <Trash2 size={15} color={colors.primary} />
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  ))}
 
-              <Text style={styles.inputLabel}>Agreed Budget (₹) *</Text>
-              <TextInput style={styles.input} placeholder="150000" keyboardType="numeric" value={budget} onChangeText={setBudget} />
+                  <DatePickerField
+                    label="Event Start Date *"
+                    value={eventStartDate}
+                    onChange={(d) => {
+                      setEventStartDate(d);
+                      if (!eventEndDate || eventEndDate < d) {
+                        setEventEndDate(d);
+                      }
+                    }}
+                  />
+
+                  <DatePickerField
+                    label="Event End Date *"
+                    value={eventEndDate}
+                    onChange={setEventEndDate}
+                    minDate={eventStartDate}
+                  />
+
+                  <Text style={styles.inputLabel}>Area (Optional)</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="e.g. Palayapalayam"
+                    value={area}
+                    onChangeText={setArea}
+                  />
+
+                  <CityAutocompleteInput
+                    value={city}
+                    onChange={setCity}
+                    cities={citySuggestionsList}
+                    label="City * (Mandatory - Auto-uppercase & auto-saved)"
+                    placeholder="e.g. MUMBAI, ERODE"
+                  />
+
+                  <Text style={styles.inputLabel}>Agreed Budget (₹) *</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="150000"
+                    keyboardType="numeric"
+                    value={budget}
+                    onChangeText={setBudget}
+                  />
+                </>
+              ) : (
+                <>
+                  {/* Ticketed Event: Event Title, Venue, Date + Separate Area (Optional) & City * + Optional Budget */}
+                  <Text style={styles.inputLabel}>Event Title *</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="e.g. Live Music Concert Night"
+                    value={name}
+                    onChangeText={setName}
+                  />
+
+                  <Text style={styles.inputLabel}>Venue *</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="e.g. Sengunthar Kalyana Mandapam"
+                    value={venueNameInput}
+                    onChangeText={setVenueNameInput}
+                  />
+                  {venues.length > 0 && (
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      style={{ marginTop: 6 }}
+                      contentContainerStyle={{ gap: 6 }}
+                    >
+                      {venues.map(v => (
+                        <TouchableOpacity
+                          key={v.id}
+                          style={[
+                            styles.venueChip,
+                            venueNameInput === v.name && styles.venueChipActive
+                          ]}
+                          onPress={() => {
+                            setVenueNameInput(v.name);
+                            if (!area && v.area) setArea(v.area);
+                            if (!city && v.city) setCity(normalizeCity(v.city));
+                          }}
+                        >
+                          <Text
+                            style={[
+                              styles.venueChipText,
+                              venueNameInput === v.name && styles.venueChipTextActive
+                            ]}
+                          >
+                            {v.name}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </ScrollView>
+                  )}
+
+                  <Text style={styles.inputLabel}>Area (Optional)</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="e.g. Palayapalayam"
+                    value={area}
+                    onChangeText={setArea}
+                  />
+
+                  <CityAutocompleteInput
+                    value={city}
+                    onChange={setCity}
+                    cities={citySuggestionsList}
+                    label="City * (Mandatory - Auto-uppercase & auto-saved)"
+                    placeholder="e.g. ERODE"
+                  />
+
+                  <DatePickerField
+                    label="Date *"
+                    value={eventStartDate}
+                    onChange={(d) => {
+                      setEventStartDate(d);
+                      setEventEndDate(d);
+                    }}
+                  />
+
+                  <Text style={styles.inputLabel}>Budget (₹) (Optional)</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Optional"
+                    keyboardType="numeric"
+                    value={budget}
+                    onChangeText={setBudget}
+                  />
+                </>
+              )}
 
               {/* Completion Toggle */}
               <TouchableOpacity
-                style={{
-                  flexDirection: 'row',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  backgroundColor: colors.surfaceSubtle,
-                  padding: 10,
-                  borderRadius: 4,
-                  marginTop: 10,
-                  borderWidth: 1,
-                  borderColor: colors.border
-                }}
+                style={styles.statusToggleBox}
                 onPress={() => setIsCompleted(!isCompleted)}
               >
                 <View>
@@ -1073,50 +1970,242 @@ export const EventsScreen: React.FC = () => {
                 </View>
               </TouchableOpacity>
 
-              <TouchableOpacity style={styles.saveButton} onPress={handleSaveEvent}>
-                <Text style={styles.saveButtonText}>Create Event</Text>
+              <TouchableOpacity
+                style={styles.saveButton}
+                onPress={handleSaveEvent}
+                disabled={saveEventMutation.isPending}
+              >
+                <Text style={styles.saveButtonText}>
+                  {saveEventMutation.isPending
+                    ? 'Saving...'
+                    : editingEvent
+                      ? 'Update Event'
+                      : 'Create Event'}
+                </Text>
               </TouchableOpacity>
             </ScrollView>
           </View>
         </View>
       </Modal>
 
-      {/* Add Service Modal */}
+      {/* Add / Edit Service Modal (No Quantity field) */}
       <Modal visible={serviceModalVisible} animationType="fade" transparent>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Add Service to Event</Text>
-            <TextInput style={styles.input} placeholder="Service Name (e.g. DJ)" value={serviceName} onChangeText={setServiceName} />
-            <TextInput style={styles.input} placeholder="Cost Price (₹)" keyboardType="numeric" value={costPrice} onChangeText={setCostPrice} />
-            <TextInput style={styles.input} placeholder="Selling Price (₹)" keyboardType="numeric" value={sellingPrice} onChangeText={setSellingPrice} />
-            <TextInput style={styles.input} placeholder="Quantity" keyboardType="numeric" value={quantity} onChangeText={setQuantity} />
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>
+                {editingService ? 'Edit Service' : 'Add Service to Event'}
+              </Text>
+              <TouchableOpacity onPress={() => setServiceModalVisible(false)}>
+                <X size={20} color={colors.textPrimary} />
+              </TouchableOpacity>
+            </View>
+
+            {serviceError ? (
+              <View style={styles.errorBox}>
+                <Text style={styles.errorText}>{serviceError}</Text>
+              </View>
+            ) : null}
+
+            <Text style={styles.inputLabel}>Service Name *</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="e.g. DJ, Photography"
+              value={serviceName}
+              onChangeText={setServiceName}
+            />
+
+            <Text style={styles.inputLabel}>Cost Price (₹) *</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="Cost Price (₹)"
+              keyboardType="numeric"
+              value={costPrice}
+              onChangeText={setCostPrice}
+            />
+
+            <Text style={styles.inputLabel}>Selling Price (₹) *</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="Selling Price (₹)"
+              keyboardType="numeric"
+              value={sellingPrice}
+              onChangeText={setSellingPrice}
+            />
+
             <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
-              <TouchableOpacity style={[styles.saveButton, { flex: 1, backgroundColor: colors.border }]} onPress={() => setServiceModalVisible(false)}>
+              <TouchableOpacity
+                style={[styles.saveButton, { flex: 1, backgroundColor: colors.border }]}
+                onPress={() => setServiceModalVisible(false)}
+              >
                 <Text style={[styles.saveButtonText, { color: colors.textPrimary }]}>Cancel</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={[styles.saveButton, { flex: 1 }]} onPress={handleAddService}>
-                <Text style={styles.saveButtonText}>Save</Text>
+              <TouchableOpacity
+                style={[styles.saveButton, { flex: 1 }]}
+                onPress={handleSaveService}
+                disabled={saveServiceMutation.isPending}
+              >
+                <Text style={styles.saveButtonText}>
+                  {saveServiceMutation.isPending ? 'Saving...' : editingService ? 'Update' : 'Save'}
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
         </View>
       </Modal>
 
-      {/* Add Expense Modal */}
+      {/* Add / Edit Expense Modal (Service Selection List + Custom Option + Date Picker) */}
       <Modal visible={expenseModalVisible} animationType="fade" transparent>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Log Actual Event Expense</Text>
-            <TextInput style={styles.input} placeholder="Expense Name (e.g. Artist Fee)" value={expenseName} onChangeText={setExpenseName} />
-            <TextInput style={styles.input} placeholder="Actual Amount (₹)" keyboardType="numeric" value={expenseAmount} onChangeText={setExpenseAmount} />
-            <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
-              <TouchableOpacity style={[styles.saveButton, { flex: 1, backgroundColor: colors.border }]} onPress={() => setExpenseModalVisible(false)}>
-                <Text style={[styles.saveButtonText, { color: colors.textPrimary }]}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={[styles.saveButton, { flex: 1 }]} onPress={handleAddExpense}>
-                <Text style={styles.saveButtonText}>Save Expense</Text>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>
+                {editingExpense ? 'Edit Event Expense' : 'Add Event Expense'}
+              </Text>
+              <TouchableOpacity onPress={() => setExpenseModalVisible(false)}>
+                <X size={20} color={colors.textPrimary} />
               </TouchableOpacity>
             </View>
+
+            {expenseError ? (
+              <View style={styles.errorBox}>
+                <Text style={styles.errorText}>{expenseError}</Text>
+              </View>
+            ) : null}
+
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              {/* Expense Type Option Tabs: Select Service vs Custom */}
+              <View style={styles.expenseTypeRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.expenseTypeBtn,
+                    expenseOption === 'SERVICE_LINKED' && styles.expenseTypeBtnActive
+                  ]}
+                  onPress={() => {
+                    setExpenseOption('SERVICE_LINKED');
+                    if (services.length > 0 && !selectedServiceId) {
+                      handleSelectExpenseService(services[0]);
+                    }
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.expenseTypeText,
+                      expenseOption === 'SERVICE_LINKED' && styles.expenseTypeTextActive
+                    ]}
+                  >
+                    1. Select Service
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.expenseTypeBtn,
+                    expenseOption === 'CUSTOM' && styles.expenseTypeBtnActive
+                  ]}
+                  onPress={() => {
+                    setExpenseOption('CUSTOM');
+                    setSelectedServiceId(null);
+                    if (!editingExpense) {
+                      setExpenseName('');
+                      setExpenseAmount('');
+                    }
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.expenseTypeText,
+                      expenseOption === 'CUSTOM' && styles.expenseTypeTextActive
+                    ]}
+                  >
+                    2. Custom Expense
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
+              {/* Service Selection List when SERVICE_LINKED */}
+              {expenseOption === 'SERVICE_LINKED' && (
+                <View style={{ marginTop: 10 }}>
+                  <Text style={styles.inputLabel}>Choose Service *</Text>
+                  {services.length === 0 ? (
+                    <View style={styles.noServicesNotice}>
+                      <Text style={{ fontSize: 11, color: colors.textSecondary }}>
+                        No services added to this event yet. Add a service first or switch to Custom Expense.
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={{ gap: 6, marginTop: 4 }}>
+                      {services.map(svc => {
+                        const isSelected = selectedServiceId === svc.id;
+                        return (
+                          <TouchableOpacity
+                            key={svc.id}
+                            style={[
+                              styles.servicePickItem,
+                              isSelected && styles.servicePickItemActive
+                            ]}
+                            onPress={() => handleSelectExpenseService(svc)}
+                          >
+                            <Text
+                              style={[
+                                styles.servicePickName,
+                                isSelected && { color: colors.primary, fontWeight: '700' }
+                              ]}
+                            >
+                              {svc.service_name}
+                            </Text>
+                            <Text style={styles.servicePickCost}>
+                              Est. {formatCurrencyINR(svc.cost_price)}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  )}
+                </View>
+              )}
+
+              <Text style={styles.inputLabel}>Expense Name *</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="Expense Name (e.g. Artist Fee)"
+                value={expenseName}
+                onChangeText={setExpenseName}
+              />
+
+              <Text style={styles.inputLabel}>Actual Amount (₹) *</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="Actual Amount (₹)"
+                keyboardType="numeric"
+                value={expenseAmount}
+                onChangeText={setExpenseAmount}
+              />
+
+              <DatePickerField
+                label="Expense Date *"
+                value={expenseDate}
+                onChange={setExpenseDate}
+              />
+
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
+                <TouchableOpacity
+                  style={[styles.saveButton, { flex: 1, backgroundColor: colors.border }]}
+                  onPress={() => setExpenseModalVisible(false)}
+                >
+                  <Text style={[styles.saveButtonText, { color: colors.textPrimary }]}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.saveButton, { flex: 1 }]}
+                  onPress={handleSaveExpense}
+                  disabled={saveExpenseMutation.isPending}
+                >
+                  <Text style={styles.saveButtonText}>
+                    {saveExpenseMutation.isPending ? 'Saving...' : editingExpense ? 'Update' : 'Save Expense'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -1140,8 +2229,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: colors.surfaceSubtle,
-    borderRadius: 4,
-    paddingHorizontal: 8,
+    borderRadius: 6,
+    paddingHorizontal: 10,
     height: 38,
     gap: 6
   },
@@ -1152,7 +2241,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.primary,
     paddingHorizontal: 12,
     height: 38,
-    borderRadius: 4,
+    borderRadius: 6,
     gap: 4
   },
   addButtonText: { color: '#FFFFFF', fontSize: 13, fontWeight: '600' },
@@ -1161,19 +2250,30 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 4,
+    borderRadius: 10,
     padding: 12
   },
-  cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
+  cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 },
   eventName: { fontSize: 14, fontWeight: '700', color: colors.textPrimary },
-  customerText: { fontSize: 11, color: colors.textSecondary, marginTop: 2 },
+  typeBadgeMini: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4
+  },
+  typeBadgeMiniText: { fontSize: 9, fontWeight: '700' },
+  customerText: { fontSize: 11, color: colors.textSecondary },
   statusBadge: {
     backgroundColor: colors.primaryLight,
     paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 2
+    paddingVertical: 3,
+    borderRadius: 4
   },
   statusText: { fontSize: 10, color: colors.primary, fontWeight: '700' },
+  cardEditBtn: {
+    padding: 5,
+    backgroundColor: colors.surfaceSubtle,
+    borderRadius: 4
+  },
   cardFooter: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -1181,7 +2281,8 @@ const styles = StyleSheet.create({
     marginTop: 10,
     paddingTop: 8,
     borderTopWidth: 1,
-    borderTopColor: colors.surfaceSubtle
+    borderTopColor: colors.surfaceSubtle,
+    gap: 8
   },
   footerRow: { flexDirection: 'row', alignItems: 'center' },
   metaText: { fontSize: 11, color: colors.textSecondary, marginLeft: 4 },
@@ -1194,24 +2295,30 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
-    alignItems: 'center'
+    alignItems: 'center',
+    gap: 8
   },
   detailTitle: { fontSize: 16, fontWeight: '700', color: colors.textPrimary },
   detailSubtitle: { fontSize: 11, color: colors.textSecondary, marginTop: 2 },
+  headerEditButton: {
+    padding: 6,
+    borderRadius: 6,
+    backgroundColor: '#F1F5F9'
+  },
   detailTabBar: {
-    flexDirection: 'row',
     backgroundColor: '#FFFFFF',
     borderBottomWidth: 1,
-    borderBottomColor: '#F1F5F9',
-    justifyContent: 'space-around',
-    paddingHorizontal: 4
+    borderBottomColor: '#F1F5F9'
+  },
+  detailTabScroll: {
+    paddingHorizontal: 8
   },
   detailTabItem: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
+    gap: 5,
+    paddingHorizontal: 12,
     paddingVertical: 12,
     borderBottomWidth: 2,
     borderBottomColor: 'transparent'
@@ -1220,7 +2327,7 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.primary
   },
   detailTabLabel: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: '600',
     color: '#64748B'
   },
@@ -1258,23 +2365,11 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     marginTop: 4
   },
-  kpiFoot: {
-    fontSize: 9,
-    color: colors.textMuted,
-    marginTop: 2
-  },
   sectionHeaderTitle: {
     fontSize: 11,
     fontWeight: '800',
     color: colors.textPrimary,
-    letterSpacing: 0.5,
-    marginBottom: 4
-  },
-  briefText: {
-    fontSize: 12,
-    color: colors.textSecondary,
-    lineHeight: 18,
-    marginTop: 4
+    letterSpacing: 0.5
   },
   infoRow: {
     flexDirection: 'row',
@@ -1282,27 +2377,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 2
   },
-  infoLabel: {
-    fontSize: 12,
-    color: colors.textSecondary
-  },
-  infoVal: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textPrimary
-  },
+  infoLabel: { fontSize: 12, color: colors.textSecondary },
+  infoVal: { fontSize: 12, fontWeight: '700', color: colors.textPrimary },
   actionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 10,
-    borderRadius: 6,
+    borderRadius: 8,
     gap: 6
   },
-  actionBtnText: {
-    fontSize: 12,
-    fontWeight: '700'
-  },
+  actionBtnText: { fontSize: 12, fontWeight: '700' },
   serviceSummaryStrip: {
     flexDirection: 'row',
     backgroundColor: colors.background,
@@ -1312,26 +2397,10 @@ const styles = StyleSheet.create({
     padding: 12,
     justifyContent: 'space-between'
   },
-  summaryStripCol: {
-    alignItems: 'center',
-    flex: 1
-  },
-  stripLabel: {
-    fontSize: 10,
-    color: colors.textSecondary,
-    fontWeight: '600'
-  },
-  stripVal: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: colors.textPrimary,
-    marginTop: 3
-  },
-  emptyCardSub: {
-    fontSize: 10,
-    color: colors.textSecondary,
-    marginTop: 2
-  },
+  summaryStripCol: { alignItems: 'center', flex: 1 },
+  stripLabel: { fontSize: 10, color: colors.textSecondary, fontWeight: '600' },
+  stripVal: { fontSize: 13, fontWeight: '800', color: colors.textPrimary, marginTop: 3 },
+  emptyCardSub: { fontSize: 10, color: colors.textSecondary, marginTop: 2 },
   statementHeader: {
     marginBottom: 10,
     borderBottomWidth: 1,
@@ -1344,14 +2413,7 @@ const styles = StyleSheet.create({
     color: colors.primary,
     letterSpacing: 0.5
   },
-  statementSub: {
-    fontSize: 10,
-    color: colors.textSecondary,
-    marginTop: 2
-  },
-  statementTable: {
-    gap: 8
-  },
+  statementTable: { gap: 8 },
   statementRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -1360,16 +2422,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.surfaceSubtle
   },
-  statementRowLabel: {
-    fontSize: 11,
-    color: colors.textSecondary,
-    flex: 1
-  },
-  statementRowVal: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textPrimary
-  },
+  statementRowLabel: { fontSize: 11, color: colors.textSecondary, flex: 1 },
+  statementRowVal: { fontSize: 12, fontWeight: '700', color: colors.textPrimary },
   statementHighlightRed: {
     backgroundColor: '#FEF2F2',
     paddingHorizontal: 8,
@@ -1382,37 +2436,21 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 4
   },
-  statementBoldLabel: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: colors.textPrimary,
-    flex: 1
-  },
-  statementBoldValRed: {
-    fontSize: 13,
-    fontWeight: '900',
-    color: colors.primary
-  },
-  statementBoldVal: {
-    fontSize: 13,
-    fontWeight: '900'
-  },
+  statementBoldLabel: { fontSize: 11, fontWeight: '800', color: colors.textPrimary, flex: 1 },
+  statementBoldValRed: { fontSize: 13, fontWeight: '900', color: colors.primary },
+  statementBoldVal: { fontSize: 13, fontWeight: '900' },
   headerPdfButton: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
     paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 4,
+    paddingVertical: 5,
+    borderRadius: 6,
     backgroundColor: '#FEF2F2',
     borderWidth: 1,
     borderColor: '#FEE2E2'
   },
-  headerPdfText: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: colors.primary
-  },
+  headerPdfText: { fontSize: 11, fontWeight: '800', color: colors.primary },
   downloadPdfBtn: {
     backgroundColor: colors.primary,
     flexDirection: 'row',
@@ -1421,17 +2459,9 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     borderRadius: 8,
     gap: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 3,
     elevation: 2
   },
-  downloadPdfBtnText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '800'
-  },
+  downloadPdfBtnText: { color: '#FFFFFF', fontSize: 14, fontWeight: '800' },
   pdfCard: {
     backgroundColor: colors.background,
     borderWidth: 1,
@@ -1447,126 +2477,39 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center'
   },
-  pdfCardTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary
-  },
-  pdfCardSub: {
-    fontSize: 11,
-    color: colors.textSecondary,
-    lineHeight: 15,
-    marginTop: 2
-  },
+  pdfCardTitle: { fontSize: 13, fontWeight: '700', color: colors.textPrimary },
+  pdfCardSub: { fontSize: 11, color: colors.textSecondary, lineHeight: 15, marginTop: 2 },
   detailCard: {
     backgroundColor: colors.background,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 8,
+    borderRadius: 10,
     padding: 14,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 3,
-    elevation: 2
-  },
-  detailCardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12
-  },
-  detailCardTitle: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: colors.textPrimary
-  },
-  statusPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 12
-  },
-  statusPillText: {
-    fontSize: 10,
-    fontWeight: '800'
-  },
-  summaryGrid: {
-    flexDirection: 'row',
-    gap: 10,
-    marginBottom: 10
-  },
-  summaryTile: {
-    flex: 1,
-    backgroundColor: colors.surfaceSubtle,
-    borderRadius: 6,
-    padding: 10,
-    borderWidth: 1,
-    borderColor: colors.border
-  },
-  summaryTileLabel: {
-    fontSize: 10,
-    color: colors.textSecondary,
-    fontWeight: '600'
-  },
-  summaryTileValue: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: colors.textPrimary,
-    marginTop: 4
-  },
-  profitBanner: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 10,
-    borderRadius: 6
-  },
-  profitBannerLabel: {
-    fontSize: 12,
-    fontWeight: '700'
-  },
-  profitBannerValue: {
-    fontSize: 14,
-    fontWeight: '900'
-  },
-  sectionBlock: {
-    gap: 8
+    elevation: 1
   },
   sectionHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center'
   },
-  sectionTitle: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: colors.textPrimary
-  },
+  sectionTitle: { fontSize: 14, fontWeight: '800', color: colors.textPrimary },
   countBadge: {
     backgroundColor: '#F3F4F6',
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 10
   },
-  countBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: colors.textSecondary
-  },
+  countBadgeText: { fontSize: 10, fontWeight: '800', color: colors.textSecondary },
   smallAddButton: {
     backgroundColor: colors.primary,
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 4,
+    paddingVertical: 6,
+    borderRadius: 6,
     gap: 4
   },
-  smallAddText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '700'
-  },
+  smallAddText: { color: '#FFFFFF', fontSize: 11, fontWeight: '700' },
   emptyCard: {
     backgroundColor: colors.background,
     borderWidth: 1,
@@ -1577,28 +2520,16 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6
   },
-  emptyCardText: {
-    fontSize: 12,
-    color: colors.textMuted,
-    fontStyle: 'italic'
-  },
+  emptyCardText: { fontSize: 12, color: colors.textMuted, fontStyle: 'italic' },
   itemCard: {
     backgroundColor: colors.background,
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 8,
     padding: 12,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.04,
-    shadowRadius: 2,
     elevation: 1
   },
-  itemCardTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10
-  },
+  itemCardTop: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   itemIconBox: {
     width: 36,
     height: 36,
@@ -1610,42 +2541,23 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 2
+    marginBottom: 2,
+    gap: 6
   },
-  itemCardTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary
-  },
-  qtyBadge: {
-    backgroundColor: '#F3F4F6',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4
-  },
-  qtyBadgeText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: colors.textSecondary
-  },
+  itemCardTitle: { fontSize: 13, fontWeight: '700', color: colors.textPrimary, flexShrink: 1 },
   typeBadge: {
     backgroundColor: '#FEF3C7',
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 4
   },
-  typeBadgeText: {
-    fontSize: 9,
-    fontWeight: '800',
-    color: '#D97706'
-  },
-  itemMetaText: {
-    fontSize: 11,
-    color: colors.textSecondary
-  },
-  expenseAmountText: {
-    fontSize: 13,
-    fontWeight: '800'
+  typeBadgeText: { fontSize: 9, fontWeight: '800', color: '#D97706' },
+  itemMetaText: { fontSize: 11, color: colors.textSecondary, marginTop: 2 },
+  expenseAmountText: { fontSize: 13, fontWeight: '800' },
+  editIconButton: {
+    padding: 6,
+    borderRadius: 6,
+    backgroundColor: '#F1F5F9'
   },
   deleteIconButton: {
     padding: 6,
@@ -1662,36 +2574,27 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: colors.surfaceSubtle
   },
-  marginLabel: {
-    fontSize: 10,
-    color: colors.textSecondary
-  },
-  marginValue: {
-    fontSize: 11,
-    fontWeight: '800'
-  },
-  deleteEventButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
+  marginLabel: { fontSize: 10, color: colors.textSecondary },
+  marginValue: { fontSize: 11, fontWeight: '800' },
+  feedbackTextArea: {
     borderWidth: 1,
-    borderColor: colors.primary,
-    backgroundColor: '#FEF2F2',
-    paddingVertical: 12,
-    borderRadius: 6,
-    gap: 6,
-    marginTop: 8
+    borderColor: colors.border,
+    borderRadius: 8,
+    padding: 12,
+    minHeight: 130,
+    fontSize: 13,
+    color: colors.textPrimary,
+    backgroundColor: '#F8FAFC'
   },
-  deleteEventText: { color: colors.primary, fontSize: 13, fontWeight: '700' },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.4)',
+    backgroundColor: 'rgba(0,0,0,0.45)',
     justifyContent: 'center',
     padding: 16
   },
   modalContent: {
     backgroundColor: colors.background,
-    borderRadius: 4,
+    borderRadius: 12,
     padding: 16,
     maxHeight: '90%'
   },
@@ -1704,30 +2607,116 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.border,
     paddingBottom: 8
   },
-  modalTitle: { fontSize: 15, fontWeight: '700', color: colors.textPrimary, marginBottom: 8 },
+  modalTitle: { fontSize: 15, fontWeight: '700', color: colors.textPrimary },
   inputLabel: { fontSize: 11, fontWeight: '600', color: colors.textPrimary, marginBottom: 4, marginTop: 8 },
   input: {
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 4,
+    borderRadius: 6,
     paddingHorizontal: 10,
-    height: 38,
+    height: 40,
     fontSize: 13,
     color: colors.textPrimary,
-    marginTop: 6
+    backgroundColor: '#FFFFFF'
   },
+  eventTypeBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#F8FAFC'
+  },
+  eventTypeBtnActive: {
+    backgroundColor: '#FEF2F2',
+    borderColor: colors.primary
+  },
+  eventTypeBtnText: { fontSize: 12, fontWeight: '600', color: colors.textSecondary },
+  eventTypeBtnTextActive: { color: colors.primary, fontWeight: '700' },
+  venueChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#E2E8F0'
+  },
+  venueChipActive: {
+    backgroundColor: '#FEF2F2',
+    borderColor: colors.primary
+  },
+  venueChipText: { fontSize: 11, fontWeight: '600', color: '#475569' },
+  venueChipTextActive: { color: colors.primary, fontWeight: '700' },
+  statusToggleBox: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: colors.surfaceSubtle,
+    padding: 10,
+    borderRadius: 6,
+    marginTop: 12,
+    borderWidth: 1,
+    borderColor: colors.border
+  },
+  expenseTypeRow: {
+    flexDirection: 'row',
+    gap: 8
+  },
+  expenseTypeBtn: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    backgroundColor: '#F8FAFC'
+  },
+  expenseTypeBtnActive: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary
+  },
+  expenseTypeText: { fontSize: 12, fontWeight: '600', color: colors.textSecondary },
+  expenseTypeTextActive: { color: '#FFFFFF', fontWeight: '700' },
+  noServicesNotice: {
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 6,
+    padding: 10,
+    marginTop: 4
+  },
+  servicePickItem: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    padding: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#FFFFFF'
+  },
+  servicePickItemActive: {
+    borderColor: colors.primary,
+    backgroundColor: '#FEF2F2'
+  },
+  servicePickName: { fontSize: 12, fontWeight: '600', color: colors.textPrimary },
+  servicePickCost: { fontSize: 11, fontWeight: '700', color: colors.textSecondary },
   saveButton: {
     backgroundColor: colors.primary,
-    paddingVertical: 10,
-    borderRadius: 4,
+    paddingVertical: 11,
+    borderRadius: 6,
     alignItems: 'center',
-    marginTop: 16
+    marginTop: 14
   },
   saveButtonText: { color: '#FFFFFF', fontSize: 13, fontWeight: '700' },
   errorBox: {
     backgroundColor: colors.primaryLight,
     padding: 8,
-    borderRadius: 4,
+    borderRadius: 6,
     marginBottom: 8
   },
   errorText: { color: colors.primary, fontSize: 11 }

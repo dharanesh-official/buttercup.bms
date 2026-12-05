@@ -258,16 +258,18 @@ export const EventDetailsScreen: React.FC<EventDetailsScreenProps> = ({ eventId,
           </View>
 
           {/* Customer Call Pill */}
-          <TouchableOpacity
-            style={styles.customerCallPill}
-            onPress={() => handleCall(event.customer_phone)}
-          >
-            <Phone size={13} color={colors.primary} />
-            <Text style={styles.customerCallText}>
-              Client: {event.customer_name} •{' '}
-              <Text style={{ fontWeight: '800' }}>{event.customer_phone}</Text>
-            </Text>
-          </TouchableOpacity>
+          {event.customer_name && event.customer_phone ? (
+            <TouchableOpacity
+              style={styles.customerCallPill}
+              onPress={() => handleCall(event.customer_phone || '')}
+            >
+              <Phone size={13} color={colors.primary} />
+              <Text style={styles.customerCallText}>
+                Client: {event.customer_name} •{' '}
+                <Text style={{ fontWeight: '800' }}>{event.customer_phone}</Text>
+              </Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
 
         {/* Financial KPI Summary Cards */}

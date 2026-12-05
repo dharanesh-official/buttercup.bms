@@ -1,13 +1,16 @@
 import {
   Artist,
+  CalendarTask,
   Category,
+  City,
   EventExpense,
   EventRecord,
   EventService,
   Profile,
   SelfFeedback,
   Venue,
-  FinanceTransaction
+  FinanceTransaction,
+  normalizeCity
 } from '@buttercup/shared';
 
 // Initial Mock Seed Data for offline local exploration
@@ -54,11 +57,18 @@ const SEED_CATEGORIES: Category[] = [
   { id: 'c8', name: 'PHOTOGRAPHER', created_at: new Date().toISOString() }
 ];
 
+const SEED_CITIES: City[] = [
+  { id: 'city_1', name: 'ERODE', created_at: new Date().toISOString() },
+  { id: 'city_2', name: 'MUMBAI', created_at: new Date().toISOString() },
+  { id: 'city_3', name: 'PUNE', created_at: new Date().toISOString() },
+  { id: 'city_4', name: 'DELHI', created_at: new Date().toISOString() }
+];
+
 const SEED_ARTISTS: Artist[] = [
-  { id: 'a1', name: 'Aarav Sharma', phone: '9876543210', category: 'SINGER', cost: 15000, city: 'Mumbai', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
-  { id: 'a2', name: 'Rohan Verma', phone: '9823456789', category: 'DJ', cost: 12000, city: 'Pune', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
-  { id: 'a3', name: 'Priya Sen', phone: '9988776655', category: 'ANCHOR', cost: 8000, city: 'Mumbai', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
-  { id: 'a4', name: 'Vikram Malhotra', phone: '9123456780', category: 'MAGICIAN', cost: 10000, city: 'Delhi', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
+  { id: 'a1', name: 'Aarav Sharma', phone: '9876543210', category: 'SINGER', cost: 15000, city: 'MUMBAI', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+  { id: 'a2', name: 'Rohan Verma', phone: '9823456789', category: 'DJ', cost: 12000, city: 'PUNE', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+  { id: 'a3', name: 'Priya Sen', phone: '9988776655', category: 'ANCHOR', cost: 8000, city: 'MUMBAI', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+  { id: 'a4', name: 'Vikram Malhotra', phone: '9123456780', category: 'MAGICIAN', cost: 10000, city: 'DELHI', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
 ];
 
 const SEED_EVENTS: EventRecord[] = [
@@ -70,6 +80,7 @@ const SEED_EVENTS: EventRecord[] = [
     event_date: new Date(Date.now() + 5 * 86400000).toISOString().split('T')[0],
     event_start_date: new Date(Date.now() + 5 * 86400000).toISOString().split('T')[0],
     event_end_date: new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0],
+    city: 'MUMBAI',
     location: 'The Grand Ballroom, Mumbai',
     budget: 150000,
     description: 'Full wedding management including decor, sound, and artist coordination.',
@@ -85,6 +96,7 @@ const SEED_EVENTS: EventRecord[] = [
     event_date: new Date(Date.now() + 12 * 86400000).toISOString().split('T')[0],
     event_start_date: new Date(Date.now() + 12 * 86400000).toISOString().split('T')[0],
     event_end_date: new Date(Date.now() + 13 * 86400000).toISOString().split('T')[0],
+    city: 'PUNE',
     location: 'JW Marriott, Pune',
     budget: 90000,
     description: 'Corporate celebration and award ceremony.',
@@ -146,13 +158,27 @@ export const localStore = {
     }
   },
 
+  getCities: (): City[] => getStore('cities', SEED_CITIES),
+  saveCity: (rawName: string): string | null => {
+    const clean = normalizeCity(rawName);
+    if (!clean) return null;
+    const list = localStore.getCities();
+    if (!list.some(c => normalizeCity(c.name) === clean)) {
+      list.push({ id: 'city_' + Date.now(), name: clean, created_at: new Date().toISOString() });
+      setStore('cities', list);
+    }
+    return clean;
+  },
+
   getArtists: (): Artist[] => getStore('artists', SEED_ARTISTS),
   saveArtist: (artist: Partial<Artist>): Artist => {
+    const normalizedCity = normalizeCity(artist.city || '');
+    if (normalizedCity) localStore.saveCity(normalizedCity);
     const list = localStore.getArtists();
     if (artist.id) {
       const idx = list.findIndex(a => a.id === artist.id);
       if (idx !== -1) {
-        list[idx] = { ...list[idx], ...artist, updated_at: new Date().toISOString() } as Artist;
+        list[idx] = { ...list[idx], ...artist, city: normalizedCity || list[idx].city, updated_at: new Date().toISOString() } as Artist;
         setStore('artists', list);
         return list[idx];
       }
@@ -161,9 +187,12 @@ export const localStore = {
       id: 'a_' + Date.now(),
       name: artist.name!,
       phone: artist.phone!,
+      contacts: artist.contacts || [{ name: 'Primary', phone: artist.phone! }],
       category: artist.category!,
       cost: artist.cost || 0,
-      city: artist.city || null,
+      area: artist.area || '',
+      city: normalizedCity,
+      enquiry_date: artist.enquiry_date || artist.booking_date || null,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString()
     };
@@ -179,26 +208,33 @@ export const localStore = {
   getEvents: (): EventRecord[] => getStore('events', SEED_EVENTS),
   getEventById: (id: string): EventRecord | undefined => localStore.getEvents().find(e => e.id === id),
   saveEvent: (event: Partial<EventRecord>): EventRecord => {
+    const normalizedCity = normalizeCity(event.city || '');
+    if (normalizedCity) localStore.saveCity(normalizedCity);
     const list = localStore.getEvents();
     if (event.id) {
       const idx = list.findIndex(e => e.id === event.id);
       if (idx !== -1) {
-        list[idx] = { ...list[idx], ...event, updated_at: new Date().toISOString() } as EventRecord;
+        list[idx] = { ...list[idx], ...event, city: normalizedCity || list[idx].city, updated_at: new Date().toISOString() } as EventRecord;
         setStore('events', list);
         return list[idx];
       }
     }
     const newEv: EventRecord = {
       id: 'e_' + Date.now(),
+      event_type: event.event_type || 'CORPORATE',
       name: event.name!,
-      customer_name: event.customer_name!,
-      customer_phone: event.customer_phone!,
+      customer_name: event.customer_name || '',
+      customer_phone: event.customer_phone || '',
+      customer_contacts: event.customer_contacts || (event.customer_phone ? [{ name: 'Primary', phone: event.customer_phone }] : []),
       event_date: event.event_start_date || event.event_date!,
       event_start_date: event.event_start_date || event.event_date!,
       event_end_date: event.event_end_date || event.event_start_date || event.event_date!,
-      location: event.location!,
+      area: event.area || '',
+      city: normalizedCity,
+      location: event.location || '',
       budget: event.budget || 0,
       description: event.description || null,
+      self_feedback: event.self_feedback || null,
       status: event.status || 'Not Completed',
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString()
@@ -341,11 +377,13 @@ export const localStore = {
 
   getVenues: (): Venue[] => getStore('venues', SEED_VENUES),
   saveVenue: (venue: Partial<Venue>): Venue => {
+    const normalizedCity = normalizeCity(venue.city || '');
+    if (normalizedCity) localStore.saveCity(normalizedCity);
     const list = localStore.getVenues();
     if (venue.id) {
       const idx = list.findIndex(v => v.id === venue.id);
       if (idx !== -1) {
-        list[idx] = { ...list[idx], ...venue, updated_at: new Date().toISOString() } as Venue;
+        list[idx] = { ...list[idx], ...venue, city: normalizedCity || list[idx].city, updated_at: new Date().toISOString() } as Venue;
         setStore('venues', list);
         return list[idx];
       }
@@ -355,10 +393,11 @@ export const localStore = {
       name: venue.name!,
       contact_person: venue.contact_person!,
       mobile_number: venue.mobile_number!,
+      contacts: venue.contacts || [{ name: venue.contact_person || 'Primary', phone: venue.mobile_number! }],
       capacity: venue.capacity || 100,
       cost: venue.cost || 0,
-      area: venue.area!,
-      city: venue.city!,
+      area: venue.area || '',
+      city: normalizedCity,
       description: venue.description || null,
       photo_url: venue.photo_url || null,
       created_at: new Date().toISOString(),
@@ -441,5 +480,32 @@ export const localStore = {
     const safe = Number(amount) || 0;
     setStore('bce_opening_balance', safe);
     return safe;
+  },
+
+  getCalendarTasks: (): CalendarTask[] => getStore('calendar_tasks', []),
+  saveCalendarTask: (task: Partial<CalendarTask> & { task_date: string; description: string }): CalendarTask => {
+    const list = localStore.getCalendarTasks();
+    if (task.id) {
+      const idx = list.findIndex((t) => t.id === task.id);
+      if (idx !== -1) {
+        list[idx] = { ...list[idx], ...task, updated_at: new Date().toISOString() } as CalendarTask;
+        setStore('calendar_tasks', list);
+        return list[idx];
+      }
+    }
+    const newTask: CalendarTask = {
+      id: 'ct_' + Date.now(),
+      task_date: task.task_date,
+      description: task.description,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    list.push(newTask);
+    setStore('calendar_tasks', list);
+    return newTask;
+  },
+  deleteCalendarTask: (id: string) => {
+    const list = localStore.getCalendarTasks().filter((t) => t.id !== id);
+    setStore('calendar_tasks', list);
   }
 };

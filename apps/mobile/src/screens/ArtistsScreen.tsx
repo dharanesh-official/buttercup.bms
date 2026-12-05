@@ -9,8 +9,7 @@ import {
   Modal,
   Alert,
   FlatList,
-  Linking,
-  ActivityIndicator
+  Linking
 } from 'react-native';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { colors } from '../theme/colors';
@@ -19,11 +18,18 @@ import { mobileStore } from '../lib/mobileStore';
 import {
   Artist,
   ArtistSchema,
+  ContactEntry,
+  getContactList,
+  isMissingColumnError,
   normalizeCategory,
   normalizeCity,
+  mergeCityNames,
   formatCurrencyINR
 } from '@buttercup/shared';
-import { Users, Plus, Trash2, Search, X } from 'lucide-react-native';
+import { Plus, Trash2, Edit2, Search, X, Phone, Calendar } from 'lucide-react-native';
+import { DatePickerField } from '../components/DatePickerField';
+import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
+import { saveMobileCityName, useMobileSavedCities } from '../lib/cities';
 
 export const ArtistsScreen: React.FC = () => {
   const queryClient = useQueryClient();
@@ -31,7 +37,7 @@ export const ArtistsScreen: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = useState('ALL');
 
   // Live Artists
-  const { data: artists = [], isLoading: isArtistsLoading } = useQuery({
+  const { data: artists = [] } = useQuery({
     queryKey: ['mobile-artists'],
     queryFn: async () => {
       if (!isLiveSupabase) return mobileStore.getArtists();
@@ -58,36 +64,123 @@ export const ArtistsScreen: React.FC = () => {
     }
   });
 
+  const { data: savedCities = [] } = useMobileSavedCities();
+  const citySuggestionsList = mergeCityNames(savedCities, artists.map(a => a.city));
+
   // Modal State
   const [modalVisible, setModalVisible] = useState(false);
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
+  const [editingArtist, setEditingArtist] = useState<Artist | null>(null);
   const [categoryInput, setCategoryInput] = useState('');
+  const [name, setName] = useState('');
+  const [contacts, setContacts] = useState<ContactEntry[]>([{ name: 'Primary', phone: '' }]);
+  const [enquiryDate, setEnquiryDate] = useState(new Date().toISOString().split('T')[0]);
   const [cost, setCost] = useState('');
+  const [area, setArea] = useState('');
   const [city, setCity] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+
+  const openAddModal = () => {
+    setEditingArtist(null);
+    setCategoryInput('');
+    setName('');
+    setContacts([{ name: 'Primary', phone: '' }]);
+    setEnquiryDate(new Date().toISOString().split('T')[0]);
+    setCost('');
+    setArea('');
+    setCity('');
+    setFormError(null);
+    setModalVisible(true);
+  };
+
+  const openEditModal = (artist: Artist) => {
+    setEditingArtist(artist);
+    setCategoryInput(artist.category);
+    setName(artist.name);
+    const existingContacts = getContactList(artist.contacts, 'Primary', artist.phone);
+    setContacts(existingContacts.length > 0 ? existingContacts : [{ name: 'Primary', phone: '' }]);
+    setEnquiryDate(artist.enquiry_date || artist.booking_date || new Date().toISOString().split('T')[0]);
+    setCost(String(artist.cost));
+    setArea(artist.area || '');
+    setCity(normalizeCity(artist.city || ''));
+    setFormError(null);
+    setModalVisible(true);
+  };
+
+  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
+    setContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
+  };
+
+  const addContactRow = () => {
+    setContacts((prev) => [...prev, { name: '', phone: '' }]);
+  };
+
+  const removeContactRow = (index: number) => {
+    setContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
+  };
 
   const saveArtistMutation = useMutation({
     mutationFn: async ({ validated, cleanCategory }: { validated: any; cleanCategory: string }) => {
       if (!isLiveSupabase) {
         mobileStore.saveCategory(cleanCategory);
-        mobileStore.saveArtist(validated);
+        await saveMobileCityName(validated.city);
+        mobileStore.saveArtist({
+          id: editingArtist?.id,
+          ...validated
+        });
         return;
       }
-      // Insert category if not exists
+      // Insert category and city if not exists
       await supabase.from('categories').upsert([{ name: cleanCategory }], { onConflict: 'name' });
-      // Insert artist
-      const { error } = await supabase.from('artists').insert([validated]);
-      if (error) throw error;
+      await saveMobileCityName(validated.city);
+
+      const writeLegacyArtist = async (isUpdate: boolean) => {
+        const { enquiry_date, ...rest } = validated;
+        const withLegacyCol = { ...rest, booking_date: enquiry_date };
+        const attempt = isUpdate
+          ? await supabase.from('artists').update({ ...withLegacyCol, updated_at: new Date().toISOString() }).eq('id', editingArtist!.id)
+          : await supabase.from('artists').insert([withLegacyCol]);
+        if (!attempt.error) return;
+        if (isMissingColumnError(attempt.error)) {
+          if (validated.contacts.length > 1) {
+            throw new Error('Please run supabase/upgrade_v3_area_city_contacts.sql in Supabase SQL Editor to store multiple contact numbers.');
+          }
+          const { contacts: _omitContacts, area: _omitArea, ...minimalPayload } = withLegacyCol;
+          const retry = isUpdate
+            ? await supabase.from('artists').update({ ...minimalPayload, updated_at: new Date().toISOString() }).eq('id', editingArtist!.id)
+            : await supabase.from('artists').insert([minimalPayload]);
+          if (retry.error) throw retry.error;
+          return;
+        }
+        throw attempt.error;
+      };
+
+      if (editingArtist?.id) {
+        const { error } = await supabase
+          .from('artists')
+          .update({ ...validated, updated_at: new Date().toISOString() })
+          .eq('id', editingArtist.id);
+        if (error) {
+          if (isMissingColumnError(error)) {
+            await writeLegacyArtist(true);
+          } else {
+            throw error;
+          }
+        }
+      } else {
+        const { error } = await supabase.from('artists').insert([validated]);
+        if (error) {
+          if (isMissingColumnError(error)) {
+            await writeLegacyArtist(false);
+          } else {
+            throw error;
+          }
+        }
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries();
       setModalVisible(false);
-      setName('');
-      setPhone('');
-      setCategoryInput('');
-      setCost('');
-      setCity('');
+      setEditingArtist(null);
       setFormError(null);
     },
     onError: (err: any) => {
@@ -112,12 +205,19 @@ export const ArtistsScreen: React.FC = () => {
   const handleSave = () => {
     try {
       const cleanCategory = normalizeCategory(categoryInput);
+      const cleanedContacts = contacts
+        .map((c) => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
+        .filter((c) => c.phone.length > 0);
+
       const validated = ArtistSchema.parse({
-        name,
-        phone,
         category: cleanCategory,
+        name,
+        phone: cleanedContacts[0]?.phone || '',
+        contacts: cleanedContacts,
         cost: Number(cost),
-        city: city || null
+        area: area || '',
+        city,
+        enquiry_date: enquiryDate || null
       });
 
       saveArtistMutation.mutate({ validated, cleanCategory });
@@ -147,10 +247,11 @@ export const ArtistsScreen: React.FC = () => {
   const suggestedCategories = categories.filter(c => c.name.includes(normalizedQuery));
 
   const filteredArtists = artists.filter(a => {
+    const artistContacts = getContactList(a.contacts, 'Primary', a.phone);
     const matchesSearch =
       a.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      a.phone.includes(searchTerm) ||
-      a.category.toLowerCase().includes(searchTerm.toLowerCase());
+      a.category.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      artistContacts.some(c => c.name.toLowerCase().includes(searchTerm.toLowerCase()) || c.phone.includes(searchTerm));
     const matchesCategory = selectedCategory === 'ALL' || a.category === selectedCategory;
     return matchesSearch && matchesCategory;
   });
@@ -163,19 +264,13 @@ export const ArtistsScreen: React.FC = () => {
           <Search size={16} color={colors.textSecondary} />
           <TextInput
             style={styles.searchInput}
-            placeholder="Search artist name, category..."
+            placeholder="Search artist, category, phone..."
             value={searchTerm}
             onChangeText={setSearchTerm}
             placeholderTextColor={colors.textMuted}
           />
         </View>
-        <TouchableOpacity
-          style={styles.addButton}
-          onPress={() => {
-            setFormError(null);
-            setModalVisible(true);
-          }}
-        >
+        <TouchableOpacity style={styles.addButton} onPress={openAddModal}>
           <Plus size={16} color="#FFFFFF" />
           <Text style={styles.addButtonText}>Add</Text>
         </TouchableOpacity>
@@ -211,41 +306,69 @@ export const ArtistsScreen: React.FC = () => {
         data={filteredArtists}
         keyExtractor={item => item.id}
         contentContainerStyle={styles.listContent}
-        renderItem={({ item }) => (
-          <View style={styles.artistCard}>
-            <View style={styles.cardHeader}>
-              <View>
-                <Text style={styles.artistName}>{item.name}</Text>
-                <View style={styles.tagContainer}>
-                  <View style={styles.categoryTag}>
-                    <Text style={styles.categoryTagText}>{item.category}</Text>
+        renderItem={({ item }) => {
+          const itemContacts = getContactList(item.contacts, 'Primary', item.phone);
+          return (
+            <View style={styles.artistCard}>
+              <View style={styles.cardHeader}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.artistName}>{item.name}</Text>
+                  <View style={styles.tagContainer}>
+                    <View style={styles.categoryTag}>
+                      <Text style={styles.categoryTagText}>{item.category}</Text>
+                    </View>
+                    {item.area || item.city ? (
+                      <Text style={styles.cityText}>
+                        {item.area ? `${item.area}, ` : ''}{item.city}
+                      </Text>
+                    ) : null}
+                    {(item.enquiry_date || item.booking_date) ? (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
+                        <Calendar size={11} color={colors.textSecondary} />
+                        <Text style={styles.cityText}>Enquiry: {item.enquiry_date || item.booking_date}</Text>
+                      </View>
+                    ) : null}
                   </View>
-                  {item.city && (
-                    <Text style={styles.cityText}>{item.city}</Text>
-                  )}
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <TouchableOpacity
+                    onPress={() => openEditModal(item)}
+                    style={styles.iconActionBtn}
+                  >
+                    <Edit2 size={15} color={colors.textSecondary} />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => handleDelete(item.id, item.name)}
+                    style={styles.iconActionBtn}
+                  >
+                    <Trash2 size={15} color={colors.primary} />
+                  </TouchableOpacity>
                 </View>
               </View>
-              <TouchableOpacity
-                onPress={() => handleDelete(item.id, item.name)}
-                style={styles.deleteButton}
-              >
-                <Trash2 size={16} color={colors.textSecondary} />
-              </TouchableOpacity>
-            </View>
 
-            <View style={styles.cardFooter}>
-              <TouchableOpacity
-                onPress={() => item.phone && Linking.openURL(`tel:${item.phone}`)}
-                activeOpacity={0.7}
-              >
-                <Text style={[styles.phoneText, { color: colors.primary, fontWeight: '600' }]}>
-                  📞 {item.phone}
-                </Text>
-              </TouchableOpacity>
-              <Text style={styles.costText}>{formatCurrencyINR(item.cost)}</Text>
+              <View style={styles.cardFooter}>
+                <View style={{ flex: 1, gap: 4 }}>
+                  {itemContacts.map((c, idx) => (
+                    <TouchableOpacity
+                      key={idx}
+                      onPress={() => Linking.openURL(`tel:${c.phone}`)}
+                      activeOpacity={0.7}
+                      style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
+                    >
+                      <Phone size={12} color={colors.primary} />
+                      <Text style={styles.phoneLabelText}>{c.name}:</Text>
+                      <Text style={[styles.phoneText, { color: colors.primary, fontWeight: '700' }]}>
+                        {c.phone}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+                <Text style={styles.costText}>{formatCurrencyINR(item.cost)}</Text>
+              </View>
             </View>
-          </View>
-        )}
+          );
+        }}
         ListEmptyComponent={
           <View style={styles.emptyContainer}>
             <Text style={styles.emptyText}>No artists found</Text>
@@ -253,12 +376,14 @@ export const ArtistsScreen: React.FC = () => {
         }
       />
 
-      {/* Add Artist Modal */}
+      {/* Add / Edit Artist Modal */}
       <Modal visible={modalVisible} animationType="slide" transparent>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Add Artist</Text>
+              <Text style={styles.modalTitle}>
+                {editingArtist ? 'Edit Artist' : 'Add Artist'}
+              </Text>
               <TouchableOpacity onPress={() => setModalVisible(false)}>
                 <X size={20} color={colors.textPrimary} />
               </TouchableOpacity>
@@ -270,25 +395,9 @@ export const ArtistsScreen: React.FC = () => {
               </View>
             )}
 
-            <ScrollView>
-              <Text style={styles.inputLabel}>Artist Full Name *</Text>
-              <TextInput
-                style={styles.input}
-                placeholder="e.g. Aarav Sharma"
-                value={name}
-                onChangeText={setName}
-              />
-
-              <Text style={styles.inputLabel}>Phone Number *</Text>
-              <TextInput
-                style={styles.input}
-                placeholder="e.g. 9876543210"
-                keyboardType="phone-pad"
-                value={phone}
-                onChangeText={setPhone}
-              />
-
-              <Text style={styles.inputLabel}>Category * (Auto-Uppercase)</Text>
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              {/* 1. Category FIRST */}
+              <Text style={styles.inputLabel}>1. Category * (Auto-Uppercase)</Text>
               <TextInput
                 style={[styles.input, styles.categoryInput]}
                 placeholder="e.g. SINGER, DJ"
@@ -297,20 +406,86 @@ export const ArtistsScreen: React.FC = () => {
                 onChangeText={text => setCategoryInput(normalizeCategory(text))}
               />
 
-              {categoryInput.length > 0 && suggestedCategories.length > 0 && (
-                <View style={styles.suggestionBox}>
-                  {suggestedCategories.slice(0, 3).map(c => (
+              {suggestedCategories.length > 0 && (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  style={{ marginTop: 6 }}
+                  contentContainerStyle={{ gap: 6 }}
+                >
+                  {suggestedCategories.slice(0, 8).map(c => (
                     <TouchableOpacity
                       key={c.id}
-                      style={styles.suggestionItem}
+                      style={[
+                        styles.catChip,
+                        categoryInput === c.name && styles.catChipActive
+                      ]}
                       onPress={() => setCategoryInput(c.name)}
                     >
-                      <Text style={styles.suggestionText}>{c.name}</Text>
-                      <Text style={styles.suggestionBadge}>Select</Text>
+                      <Text
+                        style={[
+                          styles.catChipText,
+                          categoryInput === c.name && styles.catChipTextActive
+                        ]}
+                      >
+                        {c.name}
+                      </Text>
                     </TouchableOpacity>
                   ))}
-                </View>
+                </ScrollView>
               )}
+
+              {/* 2. Artist Name SECOND */}
+              <Text style={styles.inputLabel}>2. Artist Full Name *</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="e.g. Aarav Sharma"
+                value={name}
+                onChangeText={setName}
+              />
+
+              {/* 3. Multiple Labeled Contact Numbers */}
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, marginBottom: 4 }}>
+                <Text style={[styles.inputLabel, { marginTop: 0, marginBottom: 0 }]}>Contact Numbers *</Text>
+                <TouchableOpacity
+                  onPress={addContactRow}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 2, paddingHorizontal: 6 }}
+                >
+                  <Plus size={13} color={colors.primary} />
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>Add Number</Text>
+                </TouchableOpacity>
+              </View>
+
+              {contacts.map((c, idx) => (
+                <View key={idx} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                  <TextInput
+                    style={[styles.input, { flex: 1 }]}
+                    placeholder="Label (Primary/Office)"
+                    value={c.name}
+                    onChangeText={val => handleContactChange(idx, 'name', val)}
+                  />
+                  <TextInput
+                    style={[styles.input, { flex: 1.2 }]}
+                    placeholder="Phone Number"
+                    keyboardType="phone-pad"
+                    value={c.phone}
+                    onChangeText={val => handleContactChange(idx, 'phone', val)}
+                  />
+                  {contacts.length > 1 && (
+                    <TouchableOpacity onPress={() => removeContactRow(idx)} style={{ padding: 6 }}>
+                      <Trash2 size={15} color={colors.primary} />
+                    </TouchableOpacity>
+                  )}
+                </View>
+              ))}
+
+              {/* 4. Enquiry Date Picker */}
+              <DatePickerField
+                label="Enquiry Date (Optional)"
+                value={enquiryDate}
+                onChange={setEnquiryDate}
+                allowClear
+              />
 
               <Text style={styles.inputLabel}>Standard Rate (₹) *</Text>
               <TextInput
@@ -321,17 +496,34 @@ export const ArtistsScreen: React.FC = () => {
                 onChangeText={setCost}
               />
 
-              <Text style={styles.inputLabel}>City (Optional - Alphabets only, uppercase)</Text>
+              <Text style={styles.inputLabel}>Area (Optional)</Text>
               <TextInput
                 style={styles.input}
-                placeholder="e.g. MUMBAI"
-                autoCapitalize="characters"
-                value={city}
-                onChangeText={text => setCity(normalizeCity(text))}
+                placeholder="e.g. RS Puram"
+                value={area}
+                onChangeText={setArea}
               />
 
-              <TouchableOpacity style={styles.saveButton} onPress={handleSave}>
-                <Text style={styles.saveButtonText}>Save Artist</Text>
+              <CityAutocompleteInput
+                value={city}
+                onChange={setCity}
+                cities={citySuggestionsList}
+                label="City * (Mandatory - Auto-uppercase & auto-saved)"
+                placeholder="e.g. MUMBAI"
+              />
+
+              <TouchableOpacity
+                style={styles.saveButton}
+                onPress={handleSave}
+                disabled={saveArtistMutation.isPending}
+              >
+                <Text style={styles.saveButtonText}>
+                  {saveArtistMutation.isPending
+                    ? 'Saving...'
+                    : editingArtist
+                      ? 'Update Artist'
+                      : 'Save Artist'}
+                </Text>
               </TouchableOpacity>
             </ScrollView>
           </View>
@@ -398,21 +590,25 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 4,
+    borderRadius: 6,
     padding: 12
   },
   cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
   artistName: { fontSize: 14, fontWeight: '700', color: colors.textPrimary },
-  tagContainer: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 },
+  tagContainer: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 4 },
   categoryTag: {
     backgroundColor: colors.primaryLight,
     paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: 2
+    borderRadius: 3
   },
   categoryTagText: { fontSize: 10, color: colors.primary, fontWeight: '700' },
   cityText: { fontSize: 11, color: colors.textSecondary },
-  deleteButton: { padding: 4 },
+  iconActionBtn: {
+    padding: 6,
+    backgroundColor: colors.surfaceSubtle,
+    borderRadius: 4
+  },
   cardFooter: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -422,19 +618,20 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: colors.surfaceSubtle
   },
+  phoneLabelText: { fontSize: 11, color: colors.textSecondary, fontWeight: '500' },
   phoneText: { fontSize: 12, color: colors.textSecondary },
-  costText: { fontSize: 13, fontWeight: '700', color: colors.textPrimary },
+  costText: { fontSize: 13, fontWeight: '700', color: colors.textPrimary, marginLeft: 8 },
   emptyContainer: { padding: 40, alignItems: 'center' },
   emptyText: { color: colors.textMuted, fontSize: 13 },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.4)',
+    backgroundColor: 'rgba(0,0,0,0.45)',
     justifyContent: 'center',
     padding: 16
   },
   modalContent: {
     backgroundColor: colors.background,
-    borderRadius: 4,
+    borderRadius: 10,
     padding: 16,
     maxHeight: '90%'
   },
@@ -452,33 +649,32 @@ const styles = StyleSheet.create({
   input: {
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 4,
+    borderRadius: 6,
     paddingHorizontal: 10,
     height: 38,
     fontSize: 13,
-    color: colors.textPrimary
+    color: colors.textPrimary,
+    backgroundColor: '#FFFFFF'
   },
-  categoryInput: { fontVariant: ['small-caps'] },
-  suggestionBox: {
-    backgroundColor: colors.surfaceSubtle,
+  categoryInput: { fontWeight: '700' },
+  catChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+    backgroundColor: '#F1F5F9',
     borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: 4,
-    marginTop: 4
+    borderColor: '#E2E8F0'
   },
-  suggestionItem: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    padding: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border
+  catChipActive: {
+    backgroundColor: colors.primaryLight,
+    borderColor: colors.primary
   },
-  suggestionText: { fontSize: 12, fontWeight: '600', color: colors.textPrimary },
-  suggestionBadge: { fontSize: 10, color: colors.primary, fontWeight: '700' },
+  catChipText: { fontSize: 11, fontWeight: '600', color: '#475569' },
+  catChipTextActive: { color: colors.primary, fontWeight: '700' },
   saveButton: {
     backgroundColor: colors.primary,
-    paddingVertical: 10,
-    borderRadius: 4,
+    paddingVertical: 11,
+    borderRadius: 6,
     alignItems: 'center',
     marginTop: 16
   },
@@ -486,7 +682,7 @@ const styles = StyleSheet.create({
   errorBox: {
     backgroundColor: colors.primaryLight,
     padding: 8,
-    borderRadius: 4,
+    borderRadius: 6,
     marginBottom: 8
   },
   errorText: { color: colors.primary, fontSize: 11 }

@@ -15,13 +15,28 @@ export interface Category {
   created_at: string;
 }
 
+export interface City {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
+export interface ContactEntry {
+  name: string;
+  phone: string;
+}
+
 export interface Artist {
   id: string;
   name: string;
   phone: string;
+  contacts?: ContactEntry[] | null;
   category: string;
   cost: number;
+  area?: string | null;
   city?: string | null;
+  enquiry_date?: string | null;
+  /** @deprecated Legacy column fallback only; treated strictly as enquiry date */
   booking_date?: string | null;
   created_at: string;
   updated_at: string;
@@ -32,9 +47,10 @@ export interface Venue {
   name: string;
   contact_person: string;
   mobile_number: string;
+  contacts?: ContactEntry[] | null;
   capacity: number;
   cost: number;
-  area: string;
+  area?: string | null;
   city: string;
   description?: string | null;
   photo_url?: string | null;
@@ -43,18 +59,24 @@ export interface Venue {
 }
 
 export type EventStatus = 'Completed' | 'Not Completed';
+export type EventType = 'CORPORATE' | 'TICKETED';
 
 export interface EventRecord {
   id: string;
+  event_type?: EventType | null;
   name: string;
-  customer_name: string;
-  customer_phone: string;
+  customer_name?: string | null;
+  customer_phone?: string | null;
+  customer_contacts?: ContactEntry[] | null;
   event_date: string;
   event_start_date: string;
   event_end_date: string;
-  location: string;
+  area?: string | null;
+  city?: string | null;
+  location?: string | null;
   budget: number;
   description?: string | null;
+  self_feedback?: string | null;
   status: EventStatus;
   created_at: string;
   updated_at: string;
@@ -158,4 +180,20 @@ export interface BCEFinanceSummary {
   totalEventIncome: number;
   totalEventExpenses: number;
   currentCashInHand: number;
+}
+
+export interface CalendarTask {
+  id: string;
+  task_date: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EventFeedbackEntry {
+  id: string;
+  title?: string | null;
+  note: string;
+  created_at: string;
+  updated_at: string;
 }

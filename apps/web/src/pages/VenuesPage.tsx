@@ -4,10 +4,16 @@ import { supabase, logUserActivity, isLiveSupabase, localStore } from '../lib/su
 import {
   Venue,
   VenueSchema,
+  ContactEntry,
+  getContactList,
+  isMissingColumnError,
   normalizeCity,
+  mergeCityNames,
   formatCurrencyINR
 } from '@buttercup/shared';
 import { formatFriendlyError } from '../lib/security';
+import { saveCityName, useSavedCities } from '../lib/cities';
+import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
 import {
   Search,
   Plus,
@@ -36,13 +42,11 @@ export const VenuesPage: React.FC = () => {
 
   // Form State
   const [name, setName] = useState('');
-  const [contactPerson, setContactPerson] = useState('');
-  const [mobileNumber, setMobileNumber] = useState('');
+  const [contacts, setContacts] = useState<ContactEntry[]>([{ name: '', phone: '' }]);
   const [capacity, setCapacity] = useState('');
   const [cost, setCost] = useState('');
   const [area, setArea] = useState('');
   const [city, setCity] = useState('');
-  const [showCitySuggestions, setShowCitySuggestions] = useState(false);
   const [description, setDescription] = useState('');
   const [photoUrl, setPhotoUrl] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
@@ -61,25 +65,19 @@ export const VenuesPage: React.FC = () => {
     }
   });
 
-  // Cities for filter
-  const cities = Array.from(new Set(venues.map((v) => v.city).filter(Boolean))) as string[];
+  const { data: savedCities = [] } = useSavedCities();
 
-  // Filtered city suggestions matching input
-  const normalizedCityInput = normalizeCity(city);
-  const suggestedCities = cities.filter((c) =>
-    c.includes(normalizedCityInput)
-  );
+  // Cities for filter and autocomplete suggestions
+  const cities = mergeCityNames(savedCities, venues.map((v) => v.city));
 
   const openAddModal = () => {
     setEditingVenue(null);
     setName('');
-    setContactPerson('');
-    setMobileNumber('');
+    setContacts([{ name: '', phone: '' }]);
     setCapacity('');
     setCost('');
     setArea('');
     setCity('');
-    setShowCitySuggestions(false);
     setDescription('');
     setPhotoUrl('');
     setFormError(null);
@@ -89,34 +87,51 @@ export const VenuesPage: React.FC = () => {
   const openEditModal = (venue: Venue) => {
     setEditingVenue(venue);
     setName(venue.name);
-    setContactPerson(venue.contact_person);
-    setMobileNumber(venue.mobile_number);
+    const existingContacts = getContactList(venue.contacts, venue.contact_person, venue.mobile_number);
+    setContacts(existingContacts.length > 0 ? existingContacts : [{ name: '', phone: '' }]);
     setCapacity(venue.capacity.toString());
     setCost(venue.cost.toString());
-    setArea(venue.area);
-    setCity(venue.city);
-    setShowCitySuggestions(false);
+    setArea(venue.area || '');
+    setCity(normalizeCity(venue.city || ''));
     setDescription(venue.description || '');
     setPhotoUrl(venue.photo_url || '');
     setFormError(null);
     setIsModalOpen(true);
   };
 
+  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
+    setContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
+  };
+
+  const addContactRow = () => {
+    setContacts((prev) => [...prev, { name: '', phone: '' }]);
+  };
+
+  const removeContactRow = (index: number) => {
+    setContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
+  };
+
   const saveMutation = useMutation({
     mutationFn: async () => {
+      const cleanedContacts = contacts
+        .map((c) => ({ name: c.name.trim(), phone: c.phone.trim() }))
+        .filter((c) => c.name || c.phone);
+
       const validated = VenueSchema.parse({
         name,
-        contact_person: contactPerson,
-        mobile_number: mobileNumber,
+        contact_person: cleanedContacts[0]?.name || '',
+        mobile_number: cleanedContacts[0]?.phone || '',
+        contacts: cleanedContacts,
         capacity: Number(capacity),
         cost: Number(cost),
-        area,
+        area: area || '',
         city,
         description: description || null,
         photo_url: photoUrl || null
       });
 
       if (!isLiveSupabase) {
+        await saveCityName(validated.city);
         localStore.saveVenue({
           id: editingVenue?.id,
           ...validated
@@ -124,12 +139,25 @@ export const VenuesPage: React.FC = () => {
         return;
       }
 
+      await saveCityName(validated.city);
+
       if (editingVenue) {
         const { error } = await supabase
           .from('venues')
           .update(validated)
           .eq('id', editingVenue.id);
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            if (validated.contacts.length > 1) {
+              throw new Error('Please run supabase/upgrade_v2_features.sql in Supabase SQL Editor to store multiple venue contacts.');
+            }
+            const { contacts: _omit, ...legacyPayload } = validated;
+            const retry = await supabase.from('venues').update(legacyPayload).eq('id', editingVenue.id);
+            if (retry.error) throw retry.error;
+          } else {
+            throw error;
+          }
+        }
         await logUserActivity('UPDATE', 'VENUES', editingVenue.id, { name: validated.name });
       } else {
         const { data, error } = await supabase
@@ -137,12 +165,25 @@ export const VenuesPage: React.FC = () => {
           .insert([validated])
           .select('id')
           .single();
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            if (validated.contacts.length > 1) {
+              throw new Error('Please run supabase/upgrade_v2_features.sql in Supabase SQL Editor to store multiple venue contacts.');
+            }
+            const { contacts: _omit, ...legacyPayload } = validated;
+            const retry = await supabase.from('venues').insert([legacyPayload]).select('id').single();
+            if (retry.error) throw retry.error;
+            await logUserActivity('CREATE', 'VENUES', retry.data.id, { name: validated.name });
+            return;
+          }
+          throw error;
+        }
         await logUserActivity('CREATE', 'VENUES', data.id, { name: validated.name });
       }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['venues-list'] });
+      queryClient.invalidateQueries({ queryKey: ['cities'] });
       setIsModalOpen(false);
     },
     onError: (err: any) => {
@@ -166,16 +207,16 @@ export const VenuesPage: React.FC = () => {
     }
   });
 
-  // Filter and search venues by name, area, or city
+  // Filter and search venues by name, area, city, or any contact
   const filteredVenues = venues.filter((v) => {
     const term = searchTerm.toLowerCase();
+    const venueContacts = getContactList(v.contacts, v.contact_person, v.mobile_number);
     const matchesSearch =
       v.name.toLowerCase().includes(term) ||
-      v.area.toLowerCase().includes(term) ||
+      (v.area || '').toLowerCase().includes(term) ||
       v.city.toLowerCase().includes(term) ||
-      v.contact_person.toLowerCase().includes(term) ||
-      v.mobile_number.includes(searchTerm);
-    const matchesCity = selectedCity === 'ALL' || v.city === selectedCity;
+      venueContacts.some((c) => c.name.toLowerCase().includes(term) || c.phone.includes(searchTerm));
+    const matchesCity = selectedCity === 'ALL' || normalizeCity(v.city || '') === selectedCity;
     return matchesSearch && matchesCity;
   });
 
@@ -299,26 +340,34 @@ export const VenuesPage: React.FC = () => {
 
                   <div className="flex items-center gap-1.5 text-xs text-[#4B5563]">
                     <MapPin className="w-3.5 h-3.5 text-[#C62828] shrink-0" />
-                    <span className="font-medium text-[#222222]">{venue.area}</span>, <span>{venue.city}</span>
+                    {venue.area ? (
+                      <>
+                        <span className="font-medium text-[#222222]">{venue.area}</span>, <span>{venue.city}</span>
+                      </>
+                    ) : (
+                      <span className="font-medium text-[#222222]">{venue.city}</span>
+                    )}
                   </div>
 
-                  <div className="pt-2 border-t border-gray-100 grid grid-cols-2 gap-2 text-[11px] text-[#6B7280]">
-                    <div className="flex items-center gap-1">
-                      <User className="w-3 h-3 text-gray-400 shrink-0" />
-                      <span className="truncate" title={venue.contact_person}>
-                        {venue.contact_person}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <Phone className="w-3 h-3 text-[#C62828] shrink-0" />
-                      <a
-                        href={`tel:${venue.mobile_number}`}
-                        className="font-medium text-[#C62828] hover:underline focus:outline-none flex items-center gap-0.5"
-                        title="Click to call"
-                      >
-                        <span>{venue.mobile_number}</span>
-                      </a>
-                    </div>
+                  <div className="pt-2 border-t border-gray-100 space-y-1.5 text-[11px] text-[#6B7280]">
+                    {getContactList(venue.contacts, venue.contact_person, venue.mobile_number).map((c, idx) => (
+                      <div key={idx} className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <User className="w-3 h-3 text-gray-400 shrink-0" />
+                          <span className="truncate font-medium text-[#374151]" title={c.name}>
+                            {c.name}
+                          </span>
+                        </div>
+                        <a
+                          href={`tel:${c.phone}`}
+                          className="font-medium text-[#C62828] hover:underline focus:outline-none flex items-center gap-1 shrink-0"
+                          title={`Call ${c.name}`}
+                        >
+                          <Phone className="w-3 h-3 text-[#C62828] shrink-0" />
+                          <span>{c.phone}</span>
+                        </a>
+                      </div>
+                    ))}
                   </div>
 
                   {venue.description && (
@@ -420,32 +469,59 @@ export const VenuesPage: React.FC = () => {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-xs font-medium text-[#222222] mb-1">
-                    Incharge / Contact Person *
+              {/* Multiple Labeled Phone Numbers */}
+              <div className="space-y-2 bg-[#F8FAFC] p-3 border border-[#E5E7EB] rounded-sm">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold text-[#222222]">
+                    Contact Persons & Phone Numbers *
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={contactPerson}
-                    onChange={(e) => setContactPerson(e.target.value)}
-                    placeholder="e.g. M. Senthil Kumar"
-                    className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                  />
+                  <button
+                    type="button"
+                    onClick={addContactRow}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C62828] hover:underline"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Phone Number</span>
+                  </button>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#222222] mb-1">
-                    Mobile Number *
-                  </label>
-                  <input
-                    type="tel"
-                    required
-                    value={mobileNumber}
-                    onChange={(e) => setMobileNumber(e.target.value)}
-                    placeholder="e.g. 9842712345"
-                    className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                  />
+
+                <div className="space-y-2">
+                  {contacts.map((contact, idx) => (
+                    <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                      <div className="col-span-5">
+                        <input
+                          type="text"
+                          required
+                          value={contact.name}
+                          onChange={(e) => handleContactChange(idx, 'name', e.target.value)}
+                          placeholder="Label (e.g. Primary, Office, Manager)"
+                          className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
+                        />
+                      </div>
+                      <div className={contacts.length > 1 ? 'col-span-6' : 'col-span-7'}>
+                        <input
+                          type="tel"
+                          required
+                          value={contact.phone}
+                          onChange={(e) => handleContactChange(idx, 'phone', e.target.value)}
+                          placeholder="Phone (e.g. 9842712345)"
+                          className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
+                        />
+                      </div>
+                      {contacts.length > 1 && (
+                        <div className="col-span-1 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => removeContactRow(idx)}
+                            className="p-1 text-gray-400 hover:text-[#C62828]"
+                            title="Remove contact"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
 
@@ -484,54 +560,24 @@ export const VenuesPage: React.FC = () => {
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="block text-xs font-medium text-[#222222] mb-1">
-                    Area / Landmark *
+                    Area / Landmark (Optional)
                   </label>
                   <input
                     type="text"
-                    required
                     value={area}
                     onChange={(e) => setArea(e.target.value)}
                     placeholder="e.g. Palayapalayam"
                     className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
                   />
                 </div>
-                <div className="relative">
-                  <label className="block text-xs font-medium text-[#222222] mb-1">
-                    City * (Alphabets only, auto-converted to uppercase)
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={city}
-                    onFocus={() => setShowCitySuggestions(true)}
-                    onChange={(e) => {
-                      const clean = normalizeCity(e.target.value);
-                      setCity(clean);
-                      setShowCitySuggestions(true);
-                    }}
-                    placeholder="e.g. ERODE"
-                    className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs font-mono uppercase rounded-sm focus:outline-none focus:border-[#C62828]"
-                  />
-
-                  {showCitySuggestions && suggestedCities.length > 0 && (
-                    <div className="absolute z-10 w-full mt-1 bg-white border border-[#E5E7EB] rounded-sm shadow-md max-h-36 overflow-y-auto">
-                      {suggestedCities.map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          onClick={() => {
-                            setCity(c);
-                            setShowCitySuggestions(false);
-                          }}
-                          className="w-full text-left px-3 py-1.5 text-xs text-[#222222] hover:bg-[#FEF2F2] hover:text-[#C62828] border-b border-gray-50 last:border-none flex justify-between items-center"
-                        >
-                          <span>{c}</span>
-                          <span className="text-[10px] text-gray-400">Existing</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <CityAutocompleteInput
+                  value={city}
+                  onChange={setCity}
+                  cities={cities}
+                  label="City * (Auto-uppercase & auto-saved)"
+                  placeholder="e.g. ERODE"
+                  required
+                />
               </div>
 
               <div>
@@ -611,7 +657,7 @@ export const VenuesPage: React.FC = () => {
               <div>
                 <h3 className="font-bold text-sm">{lightboxVenue.name}</h3>
                 <span className="text-[11px] text-gray-300">
-                  {lightboxVenue.area}, {lightboxVenue.city} · {lightboxVenue.capacity} Pax
+                  {lightboxVenue.area ? `${lightboxVenue.area}, ` : ''}{lightboxVenue.city} · {lightboxVenue.capacity} Pax
                 </span>
               </div>
               <button
@@ -634,19 +680,18 @@ export const VenuesPage: React.FC = () => {
 
             {/* Lightbox Footer Bar with Click-to-Call */}
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between px-4 py-2.5 bg-[#F9FAFB] border-t border-gray-200 text-xs gap-2">
-              <div className="flex items-center gap-3">
-                <span className="text-gray-500">Contact Person:</span>
-                <span className="font-bold text-[#222222]">{lightboxVenue.contact_person}</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-gray-500">Call Incharge:</span>
-                <a
-                  href={`tel:${lightboxVenue.mobile_number}`}
-                  className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#C62828] text-white rounded-sm font-semibold text-xs hover:bg-[#B71C1C] transition-colors"
-                >
-                  <Phone className="w-3.5 h-3.5" />
-                  <span>{lightboxVenue.mobile_number}</span>
-                </a>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-gray-500">Contacts:</span>
+                {getContactList(lightboxVenue.contacts, lightboxVenue.contact_person, lightboxVenue.mobile_number).map((c, idx) => (
+                  <a
+                    key={idx}
+                    href={`tel:${c.phone}`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#C62828] text-white rounded-sm font-semibold text-xs hover:bg-[#B71C1C] transition-colors"
+                  >
+                    <Phone className="w-3 h-3" />
+                    <span>{c.name}: {c.phone}</span>
+                  </a>
+                ))}
               </div>
             </div>
           </div>

@@ -6,8 +6,16 @@ import {
   EventRecord,
   EventService,
   EventExpense,
+  EventFeedbackEntry,
+  EventFeedbackEntrySchema,
   EventServiceSchema,
   EventExpenseSchema,
+  EVENT_FEEDBACK_FALLBACK_PREFIX,
+  parseEventFeedbackList,
+  serializeEventFeedbackList,
+  formatEventFeedbackText,
+  getContactList,
+  isMissingColumnError,
   calculateServiceMetrics,
   calculateServicesSummary,
   calculateExpensesSummary,
@@ -30,18 +38,27 @@ import {
   Download,
   AlertCircle,
   X,
-  CheckCircle2
+  CheckCircle2,
+  MessageSquare,
+  Save
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 
-type TabType = 'overview' | 'services' | 'expenses' | 'reports';
+type TabType = 'overview' | 'services' | 'expenses' | 'feedback' | 'reports';
 
 export const EventDetailsPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<TabType>('overview');
+
+  // Self-Feedback state (supports multiple entries + editing)
+  const [editingFeedbackId, setEditingFeedbackId] = useState<string | null>(null);
+  const [feedbackTitle, setFeedbackTitle] = useState('');
+  const [feedbackNote, setFeedbackNote] = useState('');
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [feedbackSavedMsg, setFeedbackSavedMsg] = useState<string | null>(null);
 
   // Fetch Event Details
   const { data: event, isLoading: eventLoading } = useQuery({
@@ -58,6 +75,117 @@ export const EventDetailsPage: React.FC = () => {
     },
     enabled: !!id
   });
+
+  const feedbackEntries: EventFeedbackEntry[] = parseEventFeedbackList(event);
+
+  const persistFeedbackListMutation = useMutation({
+    mutationFn: async ({ nextList, successLabel }: { nextList: EventFeedbackEntry[]; successLabel: string }) => {
+      const serialized = serializeEventFeedbackList(nextList);
+      if (!isLiveSupabase) {
+        localStore.saveEvent({ id: id!, self_feedback: serialized });
+        return successLabel;
+      }
+
+      const { data, error } = await supabase
+        .from('events')
+        .update({ self_feedback: serialized })
+        .eq('id', id!)
+        .select('id')
+        .maybeSingle();
+
+      if (error) {
+        if (isMissingColumnError(error)) {
+          const fallbackVal = serialized ? `${EVENT_FEEDBACK_FALLBACK_PREFIX}${serialized}` : null;
+          const retry = await supabase
+            .from('events')
+            .update({ description: fallbackVal })
+            .eq('id', id!)
+            .select('id')
+            .maybeSingle();
+          if (retry.error) throw retry.error;
+          if (!retry.data) {
+            throw new Error('Could not update event record. Please refresh and verify permissions.');
+          }
+        } else {
+          throw error;
+        }
+      } else if (!data) {
+        throw new Error('Could not update event record. Please refresh and verify permissions.');
+      }
+
+      await logUserActivity('UPDATE', 'EVENT_FEEDBACK', id!);
+      return successLabel;
+    },
+    onSuccess: (successLabel) => {
+      queryClient.invalidateQueries({ queryKey: ['event-details', id] });
+      queryClient.invalidateQueries({ queryKey: ['events-list'] });
+      queryClient.invalidateQueries({ queryKey: ['events-calendar'] });
+      setEditingFeedbackId(null);
+      setFeedbackTitle('');
+      setFeedbackNote('');
+      setFeedbackError(null);
+      setFeedbackSavedMsg(successLabel);
+      setTimeout(() => setFeedbackSavedMsg(null), 2500);
+    },
+    onError: (err: any) => {
+      setFeedbackError(err?.errors?.[0]?.message || err?.message || 'Failed to save self-feedback');
+    }
+  });
+
+  const handleSaveFeedbackEntry = (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedbackError(null);
+    try {
+      const validated = EventFeedbackEntrySchema.parse({
+        title: feedbackTitle,
+        note: feedbackNote
+      });
+      const now = new Date().toISOString();
+      let nextList: EventFeedbackEntry[];
+      let successLabel: string;
+
+      if (editingFeedbackId) {
+        nextList = feedbackEntries.map((item) =>
+          item.id === editingFeedbackId
+            ? { ...item, title: validated.title, note: validated.note, updated_at: now }
+            : item
+        );
+        successLabel = 'Feedback updated';
+      } else {
+        const newEntry: EventFeedbackEntry = {
+          id: 'fb_' + Date.now(),
+          title: validated.title,
+          note: validated.note,
+          created_at: now,
+          updated_at: now
+        };
+        nextList = [...feedbackEntries, newEntry];
+        successLabel = 'Feedback added';
+      }
+
+      persistFeedbackListMutation.mutate({ nextList, successLabel });
+    } catch (err: any) {
+      setFeedbackError(err?.errors?.[0]?.message || err?.message || 'Please enter feedback details');
+    }
+  };
+
+  const handleEditFeedbackItem = (item: EventFeedbackEntry) => {
+    setEditingFeedbackId(item.id);
+    setFeedbackTitle(item.title || '');
+    setFeedbackNote(item.note);
+    setFeedbackError(null);
+  };
+
+  const handleDeleteFeedbackItem = (feedbackId: string) => {
+    setFeedbackError(null);
+    const nextList = feedbackEntries.filter((item) => item.id !== feedbackId);
+    if (editingFeedbackId === feedbackId) {
+      setEditingFeedbackId(null);
+      setFeedbackTitle('');
+      setFeedbackNote('');
+    }
+    persistFeedbackListMutation.mutate({ nextList, successLabel: 'Feedback deleted' });
+  };
 
   // Fetch Event Services
   const { data: services = [] } = useQuery({
@@ -348,12 +476,27 @@ export const EventDetailsPage: React.FC = () => {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8.5);
     doc.setTextColor(75, 85, 99);
-    doc.text(`Event Date: ${event.event_start_date || event.event_date}`, 14, 35);
-    doc.text(`Client Name: ${event.customer_name}`, 14, 41);
-    doc.text(`Client Phone: ${event.customer_phone}`, 14, 47);
+    const dateRange =
+      event.event_start_date && event.event_end_date && event.event_start_date !== event.event_end_date
+        ? `${event.event_start_date} to ${event.event_end_date}`
+        : event.event_start_date || event.event_date;
+    const customerContacts = getContactList(event.customer_contacts, 'Primary', event.customer_phone);
+    doc.text(`Event Date: ${dateRange}`, 14, 35);
+    if (event.customer_name) {
+      doc.text(`Client Name: ${event.customer_name}`, 14, 41);
+    }
+    if (customerContacts.length > 0) {
+      const phonesStr = customerContacts.map((c) => `${c.name}: ${c.phone}`).join(', ');
+      doc.text(`Phone: ${phonesStr}`, 14, 47);
+    }
 
-    doc.text(`City / Venue: ${event.location}`, 120, 35);
-    doc.text(`Status: ${event.status}`, 120, 41);
+    const cityDisplay = event.city || (event.event_type !== 'TICKETED' ? event.location : '') || '—';
+    const areaDisplay = event.area ? `${event.area}, ` : '';
+    const locationLine = event.event_type === 'TICKETED'
+      ? `${event.location || '—'}${cityDisplay !== '—' ? ` (${areaDisplay}${cityDisplay})` : ''}`
+      : `${areaDisplay}${cityDisplay}`;
+    doc.text(`${event.event_type === 'TICKETED' ? 'Venue' : 'Location'}: ${locationLine}`, 120, 35);
+    doc.text(`Type: ${event.event_type === 'TICKETED' ? 'Ticketed Event' : 'Corporate Event'} · ${event.status}`, 120, 41);
     doc.text(`Statement Date: ${new Date().toLocaleDateString('en-IN')}`, 120, 47);
 
     // Section 1: Services & Estimates Table
@@ -500,7 +643,47 @@ export const EventDetailsPage: React.FC = () => {
       }
     });
 
-    doc.save(`${event.name.replace(/\s+/g, '_')}_Financial_Statement.pdf`);
+    // Section 4: Self-Feedback (at the very end of PDF, immediately after Amount / P&L section)
+    const savedFeedback = formatEventFeedbackText(event);
+    let feedbackStartY = (doc as any).lastAutoTable.finalY + 11;
+    if (feedbackStartY > 255) {
+      doc.addPage();
+      feedbackStartY = 20;
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(brandRed[0], brandRed[1], brandRed[2]);
+    doc.text('4. SELF-FEEDBACK', 14, feedbackStartY);
+
+    autoTable(doc, {
+      startY: feedbackStartY + 4,
+      body:
+        feedbackEntries.length > 0
+          ? feedbackEntries.map((item, idx) => [
+              `${idx + 1}. ${item.title ? `[${item.title}] ` : ''}${item.note}`
+            ])
+          : [[savedFeedback || 'No self-feedback recorded for this event.']],
+      theme: 'grid',
+      styles: {
+        fontSize: 8.5,
+        cellPadding: 4,
+        lineColor: borderGray,
+        lineWidth: 0.1,
+        textColor: feedbackEntries.length > 0 ? textDark : [107, 114, 128],
+        overflow: 'linebreak'
+      },
+      columnStyles: {
+        0: { cellWidth: 182, halign: 'left' }
+      }
+    });
+
+    const safeReportName = (event.name || 'event')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_')
+      .replace(/_+/g, '_');
+    doc.save(`${safeReportName}_report.pdf`);
     logUserActivity('CREATE', 'EVENT_REPORT', event.id, { action: 'DOWNLOAD_PDF' });
   };
 
@@ -533,21 +716,28 @@ export const EventDetailsPage: React.FC = () => {
                   ? `${event.event_start_date} → ${event.event_end_date}`
                   : event.event_start_date || event.event_date}
               </span>
-              <span className="flex items-center gap-1">
-                <MapPin className="w-3.5 h-3.5 text-gray-400" />
-                {event.location}
-              </span>
-              <span className="flex items-center gap-1">
-                <Phone className="w-3.5 h-3.5 text-[#C62828]" />
-                <span>{event.customer_name}</span>
-                <a
-                  href={`tel:${event.customer_phone}`}
-                  className="font-medium text-[#C62828] hover:underline"
-                  title="Click to call customer"
-                >
-                  ({event.customer_phone})
-                </a>
-              </span>
+              {event.location ? (
+                <span className="flex items-center gap-1">
+                  <MapPin className="w-3.5 h-3.5 text-gray-400" />
+                  {event.location}
+                </span>
+              ) : null}
+              {event.customer_name ? (
+                <span className="flex items-center gap-1 flex-wrap">
+                  <Phone className="w-3.5 h-3.5 text-[#C62828]" />
+                  <span>{event.customer_name}</span>
+                  {getContactList(event.customer_contacts, 'Primary', event.customer_phone).map((c, idx) => (
+                    <a
+                      key={idx}
+                      href={`tel:${c.phone}`}
+                      className="font-medium text-[#C62828] hover:underline"
+                      title={`Click to call ${c.name}`}
+                    >
+                      ({c.name}: {c.phone})
+                    </a>
+                  ))}
+                </span>
+              ) : null}
             </p>
           </div>
         </div>
@@ -562,12 +752,13 @@ export const EventDetailsPage: React.FC = () => {
       </div>
 
       {/* Internal Module Tabs */}
-      <div className="flex border-b border-[#E5E7EB] bg-white rounded-t-sm px-2">
+      <div className="flex overflow-x-auto border-b border-[#E5E7EB] bg-white rounded-t-sm px-2">
         {[
           { key: 'overview', label: '1. Overview', icon: FileText },
           { key: 'services', label: `2. Services (${services.length})`, icon: Layers },
           { key: 'expenses', label: `3. Expenses (${expenses.length})`, icon: CreditCard },
-          { key: 'reports', label: '4. Reports & PDF', icon: Download }
+          { key: 'feedback', label: `4. Self-Feedback (${feedbackEntries.length})`, icon: MessageSquare },
+          { key: 'reports', label: '5. Reports & PDF', icon: Download }
         ].map((tab) => (
           <button
             key={tab.key}
@@ -612,11 +803,50 @@ export const EventDetailsPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="bg-white p-4 border border-[#E5E7EB] rounded-sm space-y-3">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[#222222]">Event Brief & Logistics</h3>
-            <p className="text-xs text-[#4B5563] leading-relaxed">
-              {event.description || 'No additional notes provided for this event.'}
-            </p>
+          <div className="bg-white p-4 border border-[#E5E7EB] rounded-sm space-y-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-[#222222]">Event Details</h3>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs pt-1">
+              <div>
+                <span className="text-[#6B7280] block text-[10px] uppercase">Event Type</span>
+                <span className="font-semibold text-[#222222]">
+                  {event.event_type === 'TICKETED' ? 'Ticketed Event' : 'Corporate Event'}
+                </span>
+              </div>
+              {event.event_type === 'TICKETED' && event.location ? (
+                <div>
+                  <span className="text-[#6B7280] block text-[10px] uppercase">Venue</span>
+                  <span className="font-semibold text-[#222222]">{event.location}</span>
+                </div>
+              ) : null}
+              <div>
+                <span className="text-[#6B7280] block text-[10px] uppercase">Area</span>
+                <span className="font-semibold text-[#222222]">{event.area || '—'}</span>
+              </div>
+              <div>
+                <span className="text-[#6B7280] block text-[10px] uppercase">City</span>
+                <span className="font-semibold text-[#222222]">
+                  {event.city || (event.event_type !== 'TICKETED' ? event.location : '') || '—'}
+                </span>
+              </div>
+              {event.customer_name ? (
+                <div>
+                  <span className="text-[#6B7280] block text-[10px] uppercase">Customer & Phones</span>
+                  <div className="font-semibold text-[#222222]">{event.customer_name}</div>
+                  {getContactList(event.customer_contacts, 'Primary', event.customer_phone).map((c, idx) => (
+                    <div key={idx} className="text-[11px] text-[#6B7280]">
+                      {c.name}:{' '}
+                      <a href={`tel:${c.phone}`} className="text-[#C62828] font-medium hover:underline">
+                        {c.phone}
+                      </a>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              <div>
+                <span className="text-[#6B7280] block text-[10px] uppercase">Status</span>
+                <span className="font-semibold text-[#222222]">{event.status}</span>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -811,7 +1041,172 @@ export const EventDetailsPage: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 4: REPORTS */}
+      {/* TAB 4: SELF-FEEDBACK */}
+      {activeTab === 'feedback' && (
+        <div className="space-y-4">
+          <div className="bg-white p-5 border border-[#E5E7EB] rounded-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-[#E5E7EB] pb-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#222222]">
+                  {editingFeedbackId ? 'Edit Event Self-Feedback' : 'Add Event Self-Feedback'}
+                </h2>
+                <p className="text-xs text-[#6B7280]">
+                  Add multiple operational notes, client feedback, or learnings for this event. All entries appear at the end of the PDF report.
+                </p>
+              </div>
+              {feedbackSavedMsg && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 text-xs font-semibold rounded-sm">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>{feedbackSavedMsg}</span>
+                </span>
+              )}
+            </div>
+
+            {feedbackError && (
+              <div className="p-2.5 bg-[#FEF2F2] border border-[#FECACA] text-[#C62828] text-xs rounded-sm flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{feedbackError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveFeedbackEntry} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-[#222222] mb-1">
+                  Topic / Title (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={feedbackTitle}
+                  onChange={(e) => setFeedbackTitle(e.target.value)}
+                  placeholder="e.g., Client Feedback, Vendor Performance, Sound & Stage"
+                  className="w-full px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#222222] mb-1">
+                  Feedback Details *
+                </label>
+                <textarea
+                  rows={4}
+                  required
+                  value={feedbackNote}
+                  onChange={(e) => setFeedbackNote(e.target.value)}
+                  placeholder="Enter your self-feedback for this event (e.g., vendor performance, client experience, improvements for future events)..."
+                  className="w-full p-3 border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2">
+                {editingFeedbackId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingFeedbackId(null);
+                      setFeedbackTitle('');
+                      setFeedbackNote('');
+                      setFeedbackError(null);
+                    }}
+                    className="px-3 py-2 border border-[#E5E7EB] text-xs font-medium rounded-sm hover:bg-gray-50"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={persistFeedbackListMutation.isPending}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#C62828] hover:bg-[#B71C1C] text-white text-xs font-semibold rounded-sm disabled:opacity-50"
+                >
+                  {editingFeedbackId ? <Save className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                  <span>
+                    {persistFeedbackListMutation.isPending
+                      ? 'Saving...'
+                      : editingFeedbackId
+                        ? 'Update Feedback'
+                        : 'Add Feedback'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* Saved Multiple Feedback Entries */}
+          <div className="bg-white p-5 border border-[#E5E7EB] rounded-sm space-y-3">
+            <div className="flex items-center justify-between border-b border-[#E5E7EB] pb-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[#222222]">
+                Recorded Feedbacks ({feedbackEntries.length})
+              </h3>
+            </div>
+
+            {feedbackEntries.length === 0 ? (
+              <p className="text-xs text-[#6B7280] py-4 text-center">
+                No self-feedback recorded for this event yet. Use the form above to add one or more feedback entries.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {feedbackEntries.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className={`p-3.5 border rounded-sm transition-colors ${
+                      editingFeedbackId === item.id
+                        ? 'border-[#C62828] bg-[#FEF2F2]/40'
+                        : 'border-[#E5E7EB] bg-[#F9FAFB]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="space-y-1 flex-1">
+                        <div className="flex items-center flex-wrap gap-2">
+                          <span className="px-1.5 py-0.5 text-[10px] font-bold bg-[#FEF2F2] text-[#C62828] rounded-xs">
+                            #{idx + 1}
+                          </span>
+                          {item.title ? (
+                            <span className="text-xs font-bold text-[#222222]">
+                              {item.title}
+                            </span>
+                          ) : (
+                            <span className="text-xs font-semibold text-[#6B7280]">
+                              General Feedback
+                            </span>
+                          )}
+                          <span className="text-[10px] text-[#9CA3AF]">
+                            {new Date(item.updated_at || item.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#374151] whitespace-pre-wrap leading-relaxed">
+                          {item.note}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleEditFeedbackItem(item)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#4B5563] hover:text-[#C62828] hover:bg-white border border-transparent hover:border-[#E5E7EB] rounded-sm"
+                          title="Edit feedback"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteFeedbackItem(item.id)}
+                          disabled={persistFeedbackListMutation.isPending}
+                          className="p-1 text-gray-400 hover:text-[#C62828]"
+                          title="Delete feedback"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: REPORTS */}
       {activeTab === 'reports' && (
         <div className="bg-white p-6 border border-[#E5E7EB] rounded-sm space-y-4">
           <div className="border-b border-[#E5E7EB] pb-3 flex justify-between items-center">

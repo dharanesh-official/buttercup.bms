@@ -61,6 +61,7 @@ const queryClient = new QueryClient({
 function MobileAppMain() {
   const { user, profile, signOut, isAdmin, isSuperAdmin } = useMobileAuth();
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [prefilledEventDate, setPrefilledEventDate] = useState<string | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
   // Animation values for smooth sliding drawer
@@ -243,8 +244,20 @@ function MobileAppMain() {
         {activeTab === 'dashboard' && (
           <DashboardScreen onNavigate={handleSelectNav} />
         )}
-        {activeTab === 'events' && <EventsScreen />}
-        {activeTab === 'calendar' && <CalendarScreen />}
+        {activeTab === 'events' && (
+          <EventsScreen
+            prefilledCreateDate={prefilledEventDate}
+            onConsumePrefilledDate={() => setPrefilledEventDate(null)}
+          />
+        )}
+        {activeTab === 'calendar' && (
+          <CalendarScreen
+            onCreateEventForDate={(dateStr) => {
+              setPrefilledEventDate(dateStr);
+              setActiveTab('events');
+            }}
+          />
+        )}
         {activeTab === 'artists' && <ArtistsScreen />}
         {activeTab === 'venues' && <VenuesScreen />}
         {activeTab === 'finance' && <BCEFinanceScreen />}
