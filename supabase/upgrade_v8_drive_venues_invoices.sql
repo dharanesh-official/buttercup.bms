@@ -134,9 +134,10 @@ TO authenticated
 USING (public.is_admin());
 
 -- 5. Grants & Schema Reload
-GRANT ALL ON TABLE public.venue_photos TO authenticated;
-GRANT ALL ON TABLE public.invoices TO authenticated;
+GRANT ALL ON TABLE public.venue_photos TO authenticated, service_role;
+GRANT ALL ON TABLE public.invoices TO authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.drive_app_settings TO service_role;
 GRANT SELECT ON TABLE public.drive_app_settings TO authenticated;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
 
 NOTIFY pgrst, 'reload schema';
