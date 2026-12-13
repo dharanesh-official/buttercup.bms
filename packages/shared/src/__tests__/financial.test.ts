@@ -13,14 +13,23 @@ import {
   EventSchema,
   CalendarTaskSchema,
   EventFeedbackEntrySchema,
+  EventTodoListSchema,
+  parseEventTodoLists,
   parseEventFeedbackList,
   serializeEventFeedbackList,
   formatEventFeedbackText,
+  getHolidayForDate,
+  getMuhurthamForDate,
+  getHolidaysInMonth,
+  getMuhurthamsInMonth,
   getContactList,
+  FinanceTransactionSchema,
+  PAYMENT_CHECK_MESSAGES,
   calculateServiceMetrics,
   calculateServicesSummary,
   calculateExpensesSummary,
   calculateEventFinancials,
+  calculateBCECashInHand,
   formatCurrencyINR
 } from '../index';
 
@@ -230,4 +239,148 @@ test('Multiple Event Feedback Parse, Edit, and Serialize', () => {
   const formatted = formatEventFeedbackText({ self_feedback: serialized });
   assert.ok(formatted.includes('1. [Event Feedback] Great client coordination'));
   assert.ok(formatted.includes('2. [Vendor Notes] Sound setup finished 30 mins early'));
+});
+
+test('Event To-Do Lists Validation and Parsing', () => {
+  const empty = parseEventTodoLists({ todo_lists: null });
+  assert.equal(empty.length, 0);
+
+  const sampleList = {
+    id: 'list_1',
+    title: 'Stage & Decor Checklist',
+    created_at: '2026-12-07T10:00:00Z',
+    updated_at: '2026-12-07T10:00:00Z',
+    items: [
+      {
+        id: 'item_1',
+        description: 'Confirm floral backdrop colors with client',
+        status: 'Pending' as const,
+        created_at: '2026-12-07T10:00:00Z',
+        updated_at: '2026-12-07T10:00:00Z'
+      },
+      {
+        id: 'item_2',
+        description: 'Verify LED wall truss measurements',
+        status: 'Completed' as const,
+        created_at: '2026-12-07T10:00:00Z',
+        updated_at: '2026-12-07T10:05:00Z'
+      }
+    ]
+  };
+
+  assert.equal(EventTodoListSchema.safeParse(sampleList).success, true);
+
+  const parsedFromArray = parseEventTodoLists({ todo_lists: [sampleList] });
+  assert.equal(parsedFromArray.length, 1);
+  assert.equal(parsedFromArray[0].items.length, 2);
+  assert.equal(parsedFromArray[0].items[0].status, 'Pending');
+  assert.equal(parsedFromArray[0].items[1].status, 'Completed');
+
+  const parsedFromString = parseEventTodoLists({ todo_lists: JSON.stringify([sampleList]) });
+  assert.equal(parsedFromString.length, 1);
+  assert.equal(parsedFromString[0].title, 'Stage & Decor Checklist');
+});
+
+test('Tamil Nadu Govt Holidays and Muhurtham Calendar Helpers', () => {
+  const pongal = getHolidayForDate('2026-01-15');
+  assert.equal(pongal?.name, 'Pongal');
+
+  const nonHoliday = getHolidayForDate('2026-01-20');
+  assert.equal(nonHoliday, null);
+
+  // Date that is both a Govt Holiday (May Day) and a Muhurtham date
+  const mayDayHoliday = getHolidayForDate('2026-05-01');
+  const mayDayMuhurtham = getMuhurthamForDate('2026-05-01');
+  assert.equal(mayDayHoliday?.name, 'May Day');
+  assert.equal(mayDayMuhurtham?.tamilMonth, 'Chithirai');
+  assert.equal(mayDayMuhurtham?.paksha, 'Valarpirai');
+
+  const jan2026Holidays = getHolidaysInMonth(2026, 0);
+  assert.ok(jan2026Holidays.length >= 5);
+
+  const feb2026Muhurthams = getMuhurthamsInMonth(2026, 1);
+  assert.ok(feb2026Muhurthams.length >= 6);
+});
+
+test('Event Payment Status Enforcement on Completion', () => {
+  const blocked = EventSchema.safeParse({
+    event_type: 'CORPORATE',
+    name: 'Payment Pending Gala',
+    customer_name: 'Arun',
+    customer_contacts: [{ name: 'Primary', phone: '9876543210' }],
+    event_start_date: '2026-12-22',
+    event_end_date: '2026-12-22',
+    city: 'Chennai',
+    payment_status: 'Pending',
+    status: 'Completed'
+  });
+  assert.equal(blocked.success, false);
+  if (!blocked.success) {
+    assert.equal(blocked.error.issues[0].message, PAYMENT_CHECK_MESSAGES.pendingError);
+  }
+
+  const allowed = EventSchema.safeParse({
+    event_type: 'CORPORATE',
+    name: 'Paid Gala',
+    customer_name: 'Arun',
+    customer_contacts: [{ name: 'Primary', phone: '9876543210' }],
+    event_start_date: '2026-12-22',
+    event_end_date: '2026-12-22',
+    city: 'Chennai',
+    payment_status: 'Completed',
+    status: 'Completed'
+  });
+  assert.equal(allowed.success, true);
+});
+
+test('BCE Finance Separate Bank & Cash Transactions and Balances', () => {
+  const bankIn = FinanceTransactionSchema.parse({
+    type: 'CASH_IN',
+    account_type: 'BANK',
+    title: 'Client NEFT Advance',
+    amount: 50000,
+    transaction_date: '2026-12-01'
+  });
+  const bankOut = FinanceTransactionSchema.parse({
+    type: 'CASH_OUT',
+    account_type: 'BANK',
+    title: 'Vendor Online Transfer',
+    amount: 12000,
+    transaction_date: '2026-12-02'
+  });
+  const cashIn = FinanceTransactionSchema.parse({
+    type: 'CASH_IN',
+    account_type: 'CASH',
+    title: 'Walk-in Cash Deposit',
+    amount: 15000,
+    transaction_date: '2026-12-03'
+  });
+  const cashOut = FinanceTransactionSchema.parse({
+    type: 'CASH_OUT',
+    account_type: 'CASH',
+    title: 'Petty Cash Printing',
+    amount: 3500,
+    transaction_date: '2026-12-04'
+  });
+
+  const summary = calculateBCECashInHand(
+    { bank: 100000, cash: 20000 },
+    [bankIn, bankOut, cashIn, cashOut],
+    [],
+    []
+  );
+
+  // Bank Balance = Opening Bank (100000) + Bank In (50000) - Bank Out (12000) = 138000
+  assert.equal(summary.openingBankBalance, 100000);
+  assert.equal(summary.bankCashIn, 50000);
+  assert.equal(summary.bankCashOut, 12000);
+  assert.equal(summary.bankBalance, 138000);
+
+  // Cash Balance = Opening Cash (20000) + Cash In (15000) - Cash Out (3500) = 31500
+  assert.equal(summary.openingCashBalance, 20000);
+  assert.equal(summary.cashCashIn, 15000);
+  assert.equal(summary.cashCashOut, 3500);
+  assert.equal(summary.cashBalance, 31500);
+
+  assert.equal(summary.openingBalance, 120000);
 });

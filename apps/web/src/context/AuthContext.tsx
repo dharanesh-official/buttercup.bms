@@ -16,6 +16,9 @@ interface AuthContextType {
   loginDemoUser: (role?: 'SUPER_ADMIN' | 'ADMIN' | 'STAFF') => void;
 }
 
+const WEB_LAST_ACTIVITY_KEY = 'buttercup_web_last_activity';
+const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes of inactivity (Web only)
+
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -56,9 +59,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       setSession(session);
       setUser(session?.user ?? null);
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        localStorage.setItem(WEB_LAST_ACTIVITY_KEY, String(Date.now()));
+      }
       if (session?.user) {
         fetchProfile(session.user.id).finally(() => setIsLoading(false));
       } else if (!localStorage.getItem('buttercup_demo_profile')) {
@@ -72,31 +78,71 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  // Session Inactivity Auto-Logout Security Guard (30 minutes)
+  // Session Inactivity Auto-Logout Security Guard (Web only: 30 minutes)
   useEffect(() => {
     if (!user) return;
 
-    const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
-    let timeoutId: NodeJS.Timeout;
+    let timeoutId: ReturnType<typeof setTimeout>;
 
-    const resetTimer = () => {
-      clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
-        sessionStorage.setItem(
-          'buttercup_session_expired',
-          'Your session expired due to inactivity. Please sign in again.'
-        );
-        signOut();
-      }, INACTIVITY_TIMEOUT_MS);
+    const triggerTimeoutLogout = () => {
+      sessionStorage.setItem(
+        'buttercup_session_expired',
+        'Your session expired due to inactivity. Please sign in again.'
+      );
+      signOut();
     };
 
+    const scheduleCheck = (elapsedMs = 0) => {
+      clearTimeout(timeoutId);
+      const remaining = Math.max(0, INACTIVITY_TIMEOUT_MS - elapsedMs);
+      if (remaining === 0) {
+        triggerTimeoutLogout();
+        return;
+      }
+      timeoutId = setTimeout(triggerTimeoutLogout, remaining);
+    };
+
+    const savedLastRaw = localStorage.getItem(WEB_LAST_ACTIVITY_KEY);
+    const savedLast = savedLastRaw ? Number(savedLastRaw) : NaN;
+    if (!isNaN(savedLast) && Date.now() - savedLast >= INACTIVITY_TIMEOUT_MS) {
+      triggerTimeoutLogout();
+      return;
+    }
+
+    const recordActivity = () => {
+      localStorage.setItem(WEB_LAST_ACTIVITY_KEY, String(Date.now()));
+      scheduleCheck(0);
+    };
+
+    const checkOnWake = () => {
+      if (document.visibilityState === 'hidden') return;
+      const raw = localStorage.getItem(WEB_LAST_ACTIVITY_KEY);
+      const last = raw ? Number(raw) : Date.now();
+      const elapsed = Date.now() - last;
+      if (elapsed >= INACTIVITY_TIMEOUT_MS) {
+        triggerTimeoutLogout();
+      } else {
+        scheduleCheck(elapsed);
+      }
+    };
+
+    if (!savedLastRaw || isNaN(savedLast)) {
+      localStorage.setItem(WEB_LAST_ACTIVITY_KEY, String(Date.now()));
+      scheduleCheck(0);
+    } else {
+      scheduleCheck(Date.now() - savedLast);
+    }
+
     const events = ['mousedown', 'mousemove', 'keydown', 'scroll', 'touchstart'];
-    events.forEach((evt) => window.addEventListener(evt, resetTimer, { passive: true }));
-    resetTimer();
+    events.forEach((evt) => window.addEventListener(evt, recordActivity, { passive: true }));
+    document.addEventListener('visibilitychange', checkOnWake);
+    window.addEventListener('focus', checkOnWake);
 
     return () => {
       clearTimeout(timeoutId);
-      events.forEach((evt) => window.removeEventListener(evt, resetTimer));
+      events.forEach((evt) => window.removeEventListener(evt, recordActivity));
+      document.removeEventListener('visibilitychange', checkOnWake);
+      window.removeEventListener('focus', checkOnWake);
     };
   }, [user]);
 
@@ -145,6 +191,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       updated_at: new Date().toISOString()
     };
     localStorage.setItem('buttercup_demo_profile', JSON.stringify(demoProf));
+    localStorage.setItem(WEB_LAST_ACTIVITY_KEY, String(Date.now()));
     setProfile(demoProf);
     setUser({
       id: demoProf.id,
@@ -164,6 +211,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signOut = async () => {
     localStorage.removeItem('buttercup_demo_profile');
+    localStorage.removeItem(WEB_LAST_ACTIVITY_KEY);
     try {
       await logUserActivity('LOGOUT', 'AUTH', user?.id);
     } catch (e) {
@@ -174,35 +222,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setProfile(null);
     setSession(null);
   };
-
-  // --------------------------------------------------------------------------
-  // WEB INACTIVITY AUTO-LOGOUT (Security feature: Auto-logout after 30 min idle)
-  // --------------------------------------------------------------------------
-  useEffect(() => {
-    if (!user) return;
-
-    const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes of inactivity
-    let timer: NodeJS.Timeout;
-
-    const resetTimer = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        console.warn('User logged out due to inactivity.');
-        signOut();
-      }, INACTIVITY_TIMEOUT_MS);
-    };
-
-    // Listen to standard user activity events
-    const activityEvents = ['mousedown', 'mousemove', 'keydown', 'touchstart', 'scroll'];
-    activityEvents.forEach((evt) => window.addEventListener(evt, resetTimer));
-
-    resetTimer(); // Initialize timer
-
-    return () => {
-      clearTimeout(timer);
-      activityEvents.forEach((evt) => window.removeEventListener(evt, resetTimer));
-    };
-  }, [user]);
 
   const isSuperAdmin = profile?.role === 'SUPER_ADMIN';
   const isAdmin = profile?.role === 'ADMIN' || profile?.role === 'SUPER_ADMIN';

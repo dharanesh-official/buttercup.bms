@@ -3,14 +3,23 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { supabase, logUserActivity, isLiveSupabase, localStore } from '../lib/supabase';
 import {
   Venue,
+  VenuePhoto,
   VenueSchema,
   ContactEntry,
+  DRIVE_MAX_VENUE_PHOTO_BYTES,
   getContactList,
   isMissingColumnError,
   normalizeCity,
   mergeCityNames,
   formatCurrencyINR
 } from '@buttercup/shared';
+import { useAuth } from '../context/AuthContext';
+import {
+  getSignedDriveUrl,
+  manageDriveRecord,
+  uploadFileToDrive
+} from '../lib/driveClient';
+import { SecureDriveImage } from '../components/SecureDriveImage';
 import { formatFriendlyError } from '../lib/security';
 import { saveCityName, useSavedCities } from '../lib/cities';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
@@ -26,10 +35,14 @@ import {
   Users2,
   MapPin,
   Image as ImageIcon,
+  Upload,
+  RotateCcw,
+  Download,
   X
 } from 'lucide-react';
 
 export const VenuesPage: React.FC = () => {
+  const { isAdmin } = useAuth();
   const queryClient = useQueryClient();
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCity, setSelectedCity] = useState<string>('ALL');
@@ -39,6 +52,15 @@ export const VenuesPage: React.FC = () => {
   const [editingVenue, setEditingVenue] = useState<Venue | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [lightboxVenue, setLightboxVenue] = useState<Venue | null>(null);
+  const [lightboxPhoto, setLightboxPhoto] = useState<VenuePhoto | null>(null);
+
+  // Venue Photos Gallery & Drive Upload State
+  const [galleryVenue, setGalleryVenue] = useState<Venue | null>(null);
+  const [showPhotoTrash, setShowPhotoTrash] = useState(false);
+  const [galleryUploading, setGalleryUploading] = useState(false);
+  const [galleryUploadStatus, setGalleryUploadStatus] = useState<string | null>(null);
+  const [galleryError, setGalleryError] = useState<string | null>(null);
+  const [queuedDriveFiles, setQueuedDriveFiles] = useState<File[]>([]);
 
   // Form State
   const [name, setName] = useState('');
@@ -65,6 +87,20 @@ export const VenuesPage: React.FC = () => {
     }
   });
 
+  // Fetch Venue Photos stored in Google Drive
+  const { data: venuePhotos = [] } = useQuery({
+    queryKey: ['venue-photos'],
+    queryFn: async () => {
+      if (!isLiveSupabase) return [] as VenuePhoto[];
+      const { data, error } = await supabase
+        .from('venue_photos')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (error) return [] as VenuePhoto[];
+      return (data || []) as VenuePhoto[];
+    }
+  });
+
   const { data: savedCities = [] } = useSavedCities();
 
   // Cities for filter and autocomplete suggestions
@@ -80,6 +116,7 @@ export const VenuesPage: React.FC = () => {
     setCity('');
     setDescription('');
     setPhotoUrl('');
+    setQueuedDriveFiles([]);
     setFormError(null);
     setIsModalOpen(true);
   };
@@ -95,6 +132,7 @@ export const VenuesPage: React.FC = () => {
     setCity(normalizeCity(venue.city || ''));
     setDescription(venue.description || '');
     setPhotoUrl(venue.photo_url || '');
+    setQueuedDriveFiles([]);
     setFormError(null);
     setIsModalOpen(true);
   };
@@ -140,6 +178,7 @@ export const VenuesPage: React.FC = () => {
       }
 
       await saveCityName(validated.city);
+      let targetVenueId = editingVenue?.id || '';
 
       if (editingVenue) {
         const { error } = await supabase
@@ -173,17 +212,33 @@ export const VenuesPage: React.FC = () => {
             const { contacts: _omit, ...legacyPayload } = validated;
             const retry = await supabase.from('venues').insert([legacyPayload]).select('id').single();
             if (retry.error) throw retry.error;
+            targetVenueId = retry.data.id;
             await logUserActivity('CREATE', 'VENUES', retry.data.id, { name: validated.name });
-            return;
+          } else {
+            throw error;
           }
-          throw error;
+        } else {
+          targetVenueId = data.id;
+          await logUserActivity('CREATE', 'VENUES', data.id, { name: validated.name });
         }
-        await logUserActivity('CREATE', 'VENUES', data.id, { name: validated.name });
+      }
+
+      // Upload queued Google Drive photos sequentially after venue ID exists
+      if (targetVenueId && queuedDriveFiles.length > 0) {
+        for (let i = 0; i < queuedDriveFiles.length; i++) {
+          await uploadFileToDrive<VenuePhoto>({
+            kind: 'VENUE_PHOTO',
+            file: queuedDriveFiles[i],
+            venueId: targetVenueId
+          });
+        }
       }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['venues-list'] });
+      queryClient.invalidateQueries({ queryKey: ['venue-photos'] });
       queryClient.invalidateQueries({ queryKey: ['cities'] });
+      setQueuedDriveFiles([]);
       setIsModalOpen(false);
     },
     onError: (err: any) => {
@@ -220,19 +275,82 @@ export const VenuesPage: React.FC = () => {
     return matchesSearch && matchesCity;
   });
 
-  // Image Upload Handler (convert to base64 Data URL for persistent storage)
-  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      if (file.size > 2 * 1024 * 1024) {
-        setFormError('Image size exceeds 2MB limit. Please choose a smaller photo.');
-        return;
+  // Queue multiple Drive photos inside Create/Edit Venue modal
+  const handleQueueDrivePhotos = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+    const oversized = files.find((f) => f.size > DRIVE_MAX_VENUE_PHOTO_BYTES);
+    if (oversized) {
+      setFormError(`"${oversized.name}" exceeds the 10 MB photo limit.`);
+      return;
+    }
+    setFormError(null);
+    setQueuedDriveFiles((prev) => [...prev, ...files]);
+    e.target.value = '';
+  };
+
+  // Multi-file direct upload inside Venue Photos Gallery modal
+  const handleGalleryMultiUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!galleryVenue) return;
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const oversized = files.find((f) => f.size > DRIVE_MAX_VENUE_PHOTO_BYTES);
+    if (oversized) {
+      setGalleryError(`"${oversized.name}" exceeds the 10 MB per-photo limit.`);
+      return;
+    }
+
+    setGalleryError(null);
+    setGalleryUploading(true);
+    try {
+      for (let idx = 0; idx < files.length; idx++) {
+        setGalleryUploadStatus(`Uploading photo ${idx + 1} of ${files.length} to Google Drive...`);
+        await uploadFileToDrive<VenuePhoto>({
+          kind: 'VENUE_PHOTO',
+          file: files[idx],
+          venueId: galleryVenue.id
+        });
       }
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setPhotoUrl(reader.result as string);
-      };
-      reader.readAsDataURL(file);
+      await queryClient.invalidateQueries({ queryKey: ['venue-photos'] });
+      await queryClient.invalidateQueries({ queryKey: ['venues-list'] });
+      setGalleryUploadStatus(`Uploaded ${files.length} ${files.length === 1 ? 'photo' : 'photos'} cleanly.`);
+      setTimeout(() => setGalleryUploadStatus(null), 3000);
+    } catch (err: unknown) {
+      setGalleryError(err instanceof Error ? err.message : 'Failed to upload photos.');
+    } finally {
+      setGalleryUploading(false);
+    }
+  };
+
+  const handleSoftDeletePhoto = async (photo: VenuePhoto) => {
+    try {
+      setGalleryError(null);
+      await manageDriveRecord({ action: 'soft-delete', kind: 'VENUE_PHOTO', id: photo.id });
+      await queryClient.invalidateQueries({ queryKey: ['venue-photos'] });
+    } catch (err: unknown) {
+      setGalleryError(err instanceof Error ? err.message : 'Could not move photo to Trash.');
+    }
+  };
+
+  const handleRestorePhoto = async (photo: VenuePhoto) => {
+    try {
+      setGalleryError(null);
+      await manageDriveRecord({ action: 'restore', kind: 'VENUE_PHOTO', id: photo.id });
+      await queryClient.invalidateQueries({ queryKey: ['venue-photos'] });
+    } catch (err: unknown) {
+      setGalleryError(err instanceof Error ? err.message : 'Could not restore photo.');
+    }
+  };
+
+  const handleDeletePhotoForever = async (photo: VenuePhoto) => {
+    try {
+      setGalleryError(null);
+      await manageDriveRecord({ action: 'delete-forever', kind: 'VENUE_PHOTO', id: photo.id });
+      await queryClient.invalidateQueries({ queryKey: ['venue-photos'] });
+    } catch (err: unknown) {
+      setGalleryError(err instanceof Error ? err.message : 'Could not permanently delete photo.');
     }
   };
 
@@ -292,23 +410,52 @@ export const VenuesPage: React.FC = () => {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredVenues.map((venue) => (
+          {filteredVenues.map((venue) => {
+            const activeDrivePhotos = venuePhotos.filter(
+              (p) => p.venue_id === venue.id && !p.deleted_at
+            );
+            const coverDrivePhoto = activeDrivePhotos[0] || null;
+            return (
             <div
               key={venue.id}
               className="bg-white border border-[#E5E7EB] rounded-sm overflow-hidden flex flex-col justify-between hover:shadow-xs transition-shadow"
             >
               <div>
-                {/* Optional Photo or Fallback Graphic */}
-                {venue.photo_url ? (
+                {/* Cover Photo (Google Drive multi-photo or legacy photo_url, preserving custom aspect ratios) */}
+                {coverDrivePhoto ? (
+                  <div
+                    onClick={() => {
+                      setShowPhotoTrash(false);
+                      setGalleryError(null);
+                      setGalleryVenue(venue);
+                    }}
+                    className="w-full min-h-[140px] max-h-60 overflow-hidden bg-[#111827]/5 relative cursor-pointer group flex items-center justify-center border-b border-[#E5E7EB]"
+                    title="Click to open Venue Photos Gallery"
+                  >
+                    <SecureDriveImage
+                      kind="VENUE_PHOTO"
+                      recordId={coverDrivePhoto.id}
+                      alt={venue.name}
+                      className="max-h-60 w-full h-auto object-contain"
+                    />
+                    <div className="absolute top-2 left-2 bg-black/75 text-white text-[10px] font-semibold px-2 py-0.5 rounded-xs flex items-center gap-1">
+                      <ImageIcon className="w-3 h-3" />
+                      <span>{activeDrivePhotos.length} Photos</span>
+                    </div>
+                    <div className="absolute top-2 right-2 bg-black/70 text-white text-[10px] font-semibold px-2 py-0.5 rounded-xs">
+                      {venue.capacity} Pax
+                    </div>
+                  </div>
+                ) : venue.photo_url ? (
                   <div
                     onClick={() => setLightboxVenue(venue)}
-                    className="h-44 w-full overflow-hidden bg-gray-100 relative cursor-pointer group"
+                    className="w-full min-h-[140px] max-h-56 overflow-hidden bg-gray-100 relative cursor-pointer group flex items-center justify-center"
                     title="Click to view full photo"
                   >
                     <img
                       src={venue.photo_url}
                       alt={venue.name}
-                      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      className="max-h-56 w-full h-auto object-contain transition-transform duration-300 group-hover:scale-105"
                     />
                     <div className="absolute inset-0 bg-black/0 group-hover:bg-black/20 transition-colors flex items-center justify-center">
                       <span className="opacity-0 group-hover:opacity-100 bg-black/75 text-white text-[11px] font-medium px-2 py-1 rounded-xs transition-opacity flex items-center gap-1">
@@ -321,8 +468,19 @@ export const VenuesPage: React.FC = () => {
                     </div>
                   </div>
                 ) : (
-                  <div className="h-20 bg-[#F8F8F8] border-b border-[#E5E7EB] flex items-center justify-between px-4">
-                    <Building2 className="w-8 h-8 text-gray-400" />
+                  <div
+                    onClick={() => {
+                      setShowPhotoTrash(false);
+                      setGalleryError(null);
+                      setGalleryVenue(venue);
+                    }}
+                    className="h-20 bg-[#F8F8F8] border-b border-[#E5E7EB] flex items-center justify-between px-4 cursor-pointer hover:bg-gray-100"
+                    title="Click to upload photos for this venue"
+                  >
+                    <div className="flex items-center gap-2 text-gray-500">
+                      <Building2 className="w-7 h-7 text-gray-400" />
+                      <span className="text-[11px] font-medium text-[#6B7280]">+ Upload Venue Photos</span>
+                    </div>
                     <span className="text-[10px] font-semibold bg-gray-200 text-[#4B5563] px-2 py-0.5 rounded-xs">
                       {venue.capacity} Pax Capacity
                     </span>
@@ -379,24 +537,39 @@ export const VenuesPage: React.FC = () => {
               </div>
 
               {/* Card Footer Actions */}
-              <div className="p-2.5 bg-[#F8F8F8] border-t border-[#E5E7EB] flex items-center justify-end gap-1">
+              <div className="p-2.5 bg-[#F8F8F8] border-t border-[#E5E7EB] flex items-center justify-between gap-1">
                 <button
-                  onClick={() => openEditModal(venue)}
-                  className="p-1.5 text-[#4B5563] hover:text-[#222222] rounded-xs"
-                  title="Edit Venue"
+                  type="button"
+                  onClick={() => {
+                    setShowPhotoTrash(false);
+                    setGalleryError(null);
+                    setGalleryVenue(venue);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-white border border-[#E5E7EB] hover:border-[#C62828] text-[#222222] rounded-xs transition-colors"
                 >
-                  <Edit2 className="w-3.5 h-3.5" />
+                  <ImageIcon className="w-3 h-3 text-[#C62828]" />
+                  <span>Photos ({activeDrivePhotos.length})</span>
                 </button>
-                <button
-                  onClick={() => setDeleteConfirmId(venue.id)}
-                  className="p-1.5 text-[#4B5563] hover:text-[#C62828] rounded-xs"
-                  title="Delete Venue"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => openEditModal(venue)}
+                    className="p-1.5 text-[#4B5563] hover:text-[#222222] rounded-xs"
+                    title="Edit Venue"
+                  >
+                    <Edit2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => setDeleteConfirmId(venue.id)}
+                    className="p-1.5 text-[#4B5563] hover:text-[#C62828] rounded-xs"
+                    title="Delete Venue"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -593,31 +766,41 @@ export const VenuesPage: React.FC = () => {
                 />
               </div>
 
-              {/* Photo Upload / URL */}
+              {/* Multi-Photo Upload to Google Drive (Custom Aspect Ratios) */}
               <div>
                 <label className="block text-xs font-medium text-[#222222] mb-1">
-                  Venue Photo (Optional)
+                  Venue Photos (Optional · Uploads multiple to Google Drive · Any Aspect Ratio)
                 </label>
-                <div className="flex items-center gap-2">
+                <label className="flex items-center justify-center gap-2 border border-dashed border-[#D1D5DB] hover:border-[#C62828] rounded-sm p-2.5 cursor-pointer bg-[#F9FAFB] text-xs text-[#4B5563]">
+                  <Upload className="w-4 h-4 text-[#C62828]" />
+                  <span>Select one or more photos (JPG, PNG, WebP · Max 10 MB each)</span>
                   <input
                     type="file"
-                    accept="image/*"
-                    onChange={handlePhotoUpload}
-                    className="text-xs text-gray-500 file:mr-2 file:py-1 file:px-2.5 file:rounded-sm file:border-0 file:text-xs file:font-medium file:bg-[#FEF2F2] file:text-[#C62828] hover:file:bg-red-100"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    onChange={handleQueueDrivePhotos}
+                    className="hidden"
                   />
-                  {photoUrl && (
-                    <button
-                      type="button"
-                      onClick={() => setPhotoUrl('')}
-                      className="text-xs text-gray-400 hover:text-red-600"
-                    >
-                      Remove
-                    </button>
-                  )}
-                </div>
-                {photoUrl && (
-                  <div className="mt-2 h-20 w-32 rounded-xs overflow-hidden border border-gray-200">
-                    <img src={photoUrl} alt="Preview" className="w-full h-full object-cover" />
+                </label>
+                {queuedDriveFiles.length > 0 && (
+                  <div className="mt-2 space-y-1">
+                    {queuedDriveFiles.map((file, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between text-[11px] bg-[#FEF2F2] border border-red-200 px-2 py-1 rounded-xs"
+                      >
+                        <span className="truncate font-medium text-[#222222]">{file.name}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQueuedDriveFiles((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="text-gray-400 hover:text-[#C62828] ml-2"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
@@ -642,6 +825,201 @@ export const VenuesPage: React.FC = () => {
           </div>
         </div>
       )}
+      {/* Venue Photos Google Drive Gallery Modal (Custom Aspect Ratios Supported) */}
+      {galleryVenue && (() => {
+        const allForVenue = venuePhotos.filter((p) => p.venue_id === galleryVenue.id);
+        const activeList = allForVenue.filter((p) => !p.deleted_at);
+        const trashedList = allForVenue.filter((p) => Boolean(p.deleted_at));
+        const shownList = showPhotoTrash ? trashedList : activeList;
+
+        return (
+          <div className="fixed inset-0 bg-black/55 z-50 flex items-center justify-center p-4">
+            <div className="bg-white border border-[#E5E7EB] rounded-sm max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+              <div className="flex items-center justify-between px-4 py-3 border-b border-[#E5E7EB] bg-[#F8F8F8]">
+                <div>
+                  <h2 className="text-sm font-bold text-[#222222]">
+                    {galleryVenue.name} — Google Drive Photos
+                  </h2>
+                  <p className="text-[11px] text-[#6B7280]">
+                    Stored privately in Google Drive → Venues / {galleryVenue.name} (original aspect ratios preserved)
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setShowPhotoTrash(!showPhotoTrash)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-xs border ${
+                        showPhotoTrash
+                          ? 'bg-[#222222] text-white border-[#222222]'
+                          : 'bg-white text-[#4B5563] border-[#E5E7EB]'
+                      }`}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Trash ({trashedList.length})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setGalleryVenue(null)}
+                    className="p-1 text-gray-400 hover:text-black"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-4 overflow-y-auto space-y-4 flex-1">
+                {galleryError && (
+                  <div className="p-2.5 bg-red-50 border border-red-200 text-[#C62828] text-xs rounded-sm flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{galleryError}</span>
+                  </div>
+                )}
+
+                {galleryUploadStatus && (
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium rounded-sm">
+                    {galleryUploadStatus}
+                  </div>
+                )}
+
+                {!showPhotoTrash && (
+                  <label className="flex items-center justify-center gap-2 border-2 border-dashed border-[#D1D5DB] hover:border-[#C62828] rounded-sm p-3 cursor-pointer bg-[#F9FAFB] text-xs font-medium text-[#222222]">
+                    <Upload className="w-4 h-4 text-[#C62828]" />
+                    <span>
+                      {galleryUploading
+                        ? 'Uploading to Google Drive...'
+                        : 'Upload Multiple Photos (JPG, PNG, WebP · Custom aspect ratios allowed)'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      disabled={galleryUploading}
+                      onChange={handleGalleryMultiUpload}
+                      className="hidden"
+                    />
+                  </label>
+                )}
+
+                {shownList.length === 0 ? (
+                  <div className="py-12 text-center border border-[#E5E7EB] rounded-sm bg-[#F9FAFB] text-xs text-[#6B7280]">
+                    {showPhotoTrash
+                      ? 'Trash is empty.'
+                      : 'No Google Drive photos uploaded for this venue yet.'}
+                  </div>
+                ) : (
+                  <div className="columns-1 sm:columns-2 md:columns-3 gap-3 space-y-3">
+                    {shownList.map((photo) => (
+                      <div
+                        key={photo.id}
+                        className="break-inside-avoid border border-[#E5E7EB] rounded-sm overflow-hidden bg-white shadow-2xs"
+                      >
+                        <div
+                          onClick={() => setLightboxPhoto(photo)}
+                          className="bg-black/5 cursor-pointer"
+                          title="Click to inspect full resolution"
+                        >
+                          <SecureDriveImage
+                            kind="VENUE_PHOTO"
+                            recordId={photo.id}
+                            alt={photo.original_name || photo.file_name}
+                            className="w-full h-auto object-contain block"
+                          />
+                        </div>
+                        <div className="p-2 flex items-center justify-between gap-2 text-[10px] text-[#6B7280] border-t border-[#E5E7EB]">
+                          <span className="truncate">
+                            {photo.width && photo.height ? `${photo.width}×${photo.height} · ` : ''}
+                            {photo.original_name || photo.file_name}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const url = await getSignedDriveUrl('VENUE_PHOTO', photo.id, true);
+                                window.open(url, '_blank', 'noopener,noreferrer');
+                              }}
+                              className="p-1 hover:text-[#222222]"
+                              title="Download photo"
+                            >
+                              <Download className="w-3 h-3" />
+                            </button>
+                            {isAdmin && !showPhotoTrash && (
+                              <button
+                                type="button"
+                                onClick={() => handleSoftDeletePhoto(photo)}
+                                className="p-1 hover:text-[#C62828]"
+                                title="Move photo to Trash"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                            {isAdmin && showPhotoTrash && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRestorePhoto(photo)}
+                                  className="p-1 text-emerald-700 hover:underline"
+                                  title="Restore photo"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePhotoForever(photo)}
+                                  className="p-1 text-[#C62828] hover:underline"
+                                  title="Delete Forever"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Fullscreen Lightbox for Drive Photo (Preserves Custom Aspect Ratio) */}
+      {lightboxPhoto && (
+        <div
+          onClick={() => setLightboxPhoto(null)}
+          className="fixed inset-0 bg-black/85 z-[60] flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-5xl max-h-[92vh] bg-white rounded-sm overflow-hidden shadow-2xl flex flex-col"
+          >
+            <div className="flex items-center justify-between px-4 py-2 bg-[#1F2937] text-white text-xs">
+              <span className="font-semibold truncate">
+                {lightboxPhoto.original_name || lightboxPhoto.file_name}
+              </span>
+              <button
+                type="button"
+                onClick={() => setLightboxPhoto(null)}
+                className="p-1 text-gray-300 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-black flex items-center justify-center p-2 max-h-[82vh] overflow-auto">
+              <SecureDriveImage
+                kind="VENUE_PHOTO"
+                recordId={lightboxPhoto.id}
+                alt={lightboxPhoto.original_name || lightboxPhoto.file_name}
+                className="max-w-full max-h-[78vh] w-auto h-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Lightbox Image Modal (Preserves Original Uploaded Aspect Ratio Dynamically) */}
       {lightboxVenue && lightboxVenue.photo_url && (
         <div

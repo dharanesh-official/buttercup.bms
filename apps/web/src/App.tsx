@@ -12,6 +12,7 @@ import { VenuesPage } from './pages/VenuesPage';
 import { BCEFinancePage } from './pages/BCEFinancePage';
 import { SelfFeedbackPage } from './pages/SelfFeedbackPage';
 import { UserManagementPage } from './pages/UserManagementPage';
+import { InvoicesPage } from './pages/InvoicesPage';
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, isLoading } = useAuth();
@@ -55,6 +56,7 @@ export const App: React.FC = () => {
             <Route path="finance" element={<BCEFinancePage />} />
             <Route path="feedback" element={<SelfFeedbackPage />} />
             <Route path="users" element={<UserManagementPage />} />
+            <Route path="invoices" element={<InvoicesPage />} />
           </Route>
 
           <Route path="*" element={<Navigate to="/" replace />} />

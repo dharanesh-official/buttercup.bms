@@ -18,12 +18,20 @@ import { isLiveSupabase, supabase } from '../lib/supabase';
 import { mobileStore } from '../lib/mobileStore';
 import {
   EventRecord,
+  EventPaymentStatus,
   EventSchema,
   EventType,
   EventService,
   EventExpense,
   EventFeedbackEntry,
   EventFeedbackEntrySchema,
+  EventTodoList,
+  EventTodoItem,
+  EventTodoStatus,
+  EventTodoListSchema,
+  EventTodoItemSchema,
+  PAYMENT_CHECK_MESSAGES,
+  parseEventTodoLists,
   EVENT_FEEDBACK_FALLBACK_PREFIX,
   parseEventFeedbackList,
   serializeEventFeedbackList,
@@ -55,11 +63,26 @@ import {
   Briefcase,
   Ticket,
   CheckCircle2,
-  Save
+  CheckSquare,
+  Square,
+  ListTodo,
+  Save,
+  ChevronDown,
+  ChevronUp,
+  Check
 } from 'lucide-react-native';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system';
+import {
+  readMobilePaymentStatusMap,
+  saveMobileFallbackPaymentStatus,
+  resolveMobileEventPaymentStatus
+} from '../lib/eventPaymentStatus';
+import {
+  PaymentVerificationModal,
+  PaymentVerificationModalState
+} from '../components/PaymentVerificationModal';
 import { DatePickerField } from '../components/DatePickerField';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
 import { saveMobileCityName, useMobileSavedCities } from '../lib/cities';
@@ -70,6 +93,34 @@ function escapeHtml(text: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+const TODO_FALLBACK_FILE = FileSystem.documentDirectory
+  ? `${FileSystem.documentDirectory}buttercup_event_todos_fallback.json`
+  : null;
+
+async function readFallbackTodosMap(): Promise<Record<string, EventTodoList[]>> {
+  if (!TODO_FALLBACK_FILE) return {};
+  try {
+    const info = await FileSystem.getInfoAsync(TODO_FALLBACK_FILE);
+    if (!info.exists) return {};
+    const raw = await FileSystem.readAsStringAsync(TODO_FALLBACK_FILE);
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveFallbackEventTodos(eventId: string, lists: EventTodoList[]): Promise<void> {
+  if (!TODO_FALLBACK_FILE) return;
+  try {
+    const map = await readFallbackTodosMap();
+    map[eventId] = lists;
+    await FileSystem.writeAsStringAsync(TODO_FALLBACK_FILE, JSON.stringify(map));
+  } catch {
+    // ignore fallback storage error
+  }
 }
 
 interface EventsScreenProps {
@@ -88,6 +139,14 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
 
   // Fetch Events live from Supabase
+  const [fallbackTodosMap, setFallbackTodosMap] = useState<Record<string, EventTodoList[]>>({});
+  const [fallbackPaymentMap, setFallbackPaymentMap] = useState<Record<string, EventPaymentStatus>>({});
+
+  useEffect(() => {
+    readFallbackTodosMap().then(setFallbackTodosMap).catch(() => {});
+    readMobilePaymentStatusMap().then(setFallbackPaymentMap).catch(() => {});
+  }, []);
+
   const { data: events = [] } = useQuery({
     queryKey: ['mobile-events'],
     queryFn: async () => {
@@ -165,13 +224,171 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
 
   const feedbackEntries = parseEventFeedbackList(selectedEvent);
 
+  // Event To-Do Lists state
+  const [newTodoListTitle, setNewTodoListTitle] = useState('');
+  const [taskInputByListId, setTaskInputByListId] = useState<Record<string, string>>({});
+  const [todoError, setTodoError] = useState<string | null>(null);
+  const [todoSavedBanner, setTodoSavedBanner] = useState<string | null>(null);
+
+  const todoLists: EventTodoList[] = selectedEvent
+    ? selectedEvent.todo_lists !== undefined
+      ? parseEventTodoLists(selectedEvent)
+      : fallbackTodosMap[selectedEvent.id] || []
+    : [];
+
   useEffect(() => {
     setEditingFeedbackId(null);
     setFeedbackTitle('');
     setFeedbackNote('');
     setFeedbackError(null);
     setFeedbackSavedBanner(null);
+    setNewTodoListTitle('');
+    setTaskInputByListId({});
+    setTodoError(null);
+    setTodoSavedBanner(null);
   }, [selectedEventId]);
+
+  const persistTodoListsMutation = useMutation({
+    mutationFn: async ({ nextLists, successLabel }: { nextLists: EventTodoList[]; successLabel: string }) => {
+      if (!selectedEvent) throw new Error('No event selected');
+
+      if (!isLiveSupabase) {
+        mobileStore.saveEvent({ id: selectedEvent.id, todo_lists: nextLists });
+        return { successLabel, nextLists, eventId: selectedEvent.id };
+      }
+
+      const { data, error } = await supabase
+        .from('events')
+        .update({ todo_lists: nextLists, updated_at: new Date().toISOString() } as any)
+        .eq('id', selectedEvent.id)
+        .select('id')
+        .maybeSingle();
+
+      if (error) {
+        if (isMissingColumnError(error)) {
+          await saveFallbackEventTodos(selectedEvent.id, nextLists);
+          mobileStore.saveEvent({ id: selectedEvent.id, todo_lists: nextLists });
+        } else {
+          throw error;
+        }
+      } else {
+        await saveFallbackEventTodos(selectedEvent.id, nextLists);
+        if (!data) {
+          throw new Error('Could not update event record. Please refresh and verify permissions.');
+        }
+      }
+
+      return { successLabel, nextLists, eventId: selectedEvent.id };
+    },
+    onSuccess: ({ successLabel, nextLists, eventId }) => {
+      setFallbackTodosMap((prev) => ({ ...prev, [eventId]: nextLists }));
+      queryClient.invalidateQueries({ queryKey: ['mobile-events'] });
+      setTodoError(null);
+      setTodoSavedBanner(successLabel);
+      setTimeout(() => setTodoSavedBanner(null), 2200);
+    },
+    onError: (err: any) => {
+      const msg = err?.errors?.[0]?.message || err?.message || 'Failed to update to-do list';
+      setTodoError(msg);
+      Alert.alert('Error', msg);
+    }
+  });
+
+  const handleCreateTodoList = () => {
+    setTodoError(null);
+    const parsed = EventTodoListSchema.safeParse({ title: newTodoListTitle.trim() });
+    if (!parsed.success) {
+      setTodoError(parsed.error.errors[0]?.message || 'Enter a To-Do list title');
+      return;
+    }
+    const now = new Date().toISOString();
+    const newList: EventTodoList = {
+      id: 'tdl_' + Date.now(),
+      title: parsed.data.title,
+      items: [],
+      created_at: now,
+      updated_at: now
+    };
+    setNewTodoListTitle('');
+    persistTodoListsMutation.mutate({
+      nextLists: [...todoLists, newList],
+      successLabel: 'To-Do list created'
+    });
+  };
+
+  const handleDeleteTodoList = (listId: string) => {
+    setTodoError(null);
+    const nextLists = todoLists.filter((l) => l.id !== listId);
+    persistTodoListsMutation.mutate({
+      nextLists,
+      successLabel: 'To-Do list deleted'
+    });
+  };
+
+  const handleAddTodoTask = (listId: string) => {
+    setTodoError(null);
+    const rawDesc = (taskInputByListId[listId] || '').trim();
+    const parsed = EventTodoItemSchema.safeParse({ description: rawDesc, status: 'Pending' });
+    if (!parsed.success) {
+      setTodoError(parsed.error.errors[0]?.message || 'Enter a task description');
+      return;
+    }
+    const now = new Date().toISOString();
+    const newItem: EventTodoItem = {
+      id: 'tdi_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      description: parsed.data.description,
+      status: 'Pending',
+      created_at: now,
+      updated_at: now
+    };
+    const nextLists = todoLists.map((list) =>
+      list.id === listId
+        ? { ...list, items: [...list.items, newItem], updated_at: now }
+        : list
+    );
+    setTaskInputByListId((prev) => ({ ...prev, [listId]: '' }));
+    persistTodoListsMutation.mutate({
+      nextLists,
+      successLabel: 'Task added (Pending)'
+    });
+  };
+
+  const handleToggleTodoItem = (listId: string, itemId: string) => {
+    setTodoError(null);
+    const now = new Date().toISOString();
+    let newStatusLabel: EventTodoStatus = 'Completed';
+    const nextLists: EventTodoList[] = todoLists.map((list) => {
+      if (list.id !== listId) return list;
+      return {
+        ...list,
+        updated_at: now,
+        items: list.items.map((item) => {
+          if (item.id !== itemId) return item;
+          const nextStatus: EventTodoStatus = item.status === 'Completed' ? 'Pending' : 'Completed';
+          newStatusLabel = nextStatus;
+          return { ...item, status: nextStatus, updated_at: now };
+        })
+      };
+    });
+    persistTodoListsMutation.mutate({
+      nextLists,
+      successLabel: `Marked ${newStatusLabel}`
+    });
+  };
+
+  const handleDeleteTodoItem = (listId: string, itemId: string) => {
+    setTodoError(null);
+    const now = new Date().toISOString();
+    const nextLists = todoLists.map((list) =>
+      list.id === listId
+        ? { ...list, updated_at: now, items: list.items.filter((it) => it.id !== itemId) }
+        : list
+    );
+    persistTodoListsMutation.mutate({
+      nextLists,
+      successLabel: 'Task removed'
+    });
+  };
 
   // Add / Edit Event Modal State
   const [modalVisible, setModalVisible] = useState(false);
@@ -186,8 +403,12 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
   const [area, setArea] = useState('');
   const [city, setCity] = useState('');
   const [budget, setBudget] = useState('');
+  const [paymentStatus, setPaymentStatus] = useState<EventPaymentStatus>('Pending');
+  const [showModalPaymentDropdown, setShowModalPaymentDropdown] = useState(false);
+  const [showDetailPaymentDropdown, setShowDetailPaymentDropdown] = useState(false);
   const [isCompleted, setIsCompleted] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [verificationState, setVerificationState] = useState<PaymentVerificationModalState | null>(null);
 
   // Add / Edit Service Modal State (No Qty field)
   const [serviceModalVisible, setServiceModalVisible] = useState(false);
@@ -206,6 +427,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
   const [expenseAmount, setExpenseAmount] = useState('');
   const [expenseDate, setExpenseDate] = useState(new Date().toISOString().split('T')[0]);
   const [expenseError, setExpenseError] = useState<string | null>(null);
+  const [showServiceDropdown, setShowServiceDropdown] = useState(false);
 
   // Open Create Event Modal
   const openAddEventModalForDate = (targetDate?: string) => {
@@ -223,6 +445,8 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
     setArea('');
     setCity('');
     setBudget('');
+    setPaymentStatus('Pending');
+    setShowModalPaymentDropdown(false);
     setIsCompleted(false);
     setFormError(null);
     setModalVisible(true);
@@ -253,6 +477,8 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
     setArea(ev.area || '');
     setCity(normalizeCity(ev.city || (evType !== 'TICKETED' ? (ev.location || '') : '')));
     setBudget(ev.budget ? String(ev.budget) : '');
+    setPaymentStatus(resolveMobileEventPaymentStatus(ev, fallbackPaymentMap));
+    setShowModalPaymentDropdown(false);
     setIsCompleted(ev.status === 'Completed');
     setFormError(null);
     setModalVisible(true);
@@ -307,6 +533,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
     }
     setExpenseDate(new Date().toISOString().split('T')[0]);
     setExpenseError(null);
+    setShowServiceDropdown(false);
     setExpenseModalVisible(true);
   };
 
@@ -319,6 +546,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
     setExpenseAmount(String(exp.expense_amount));
     setExpenseDate(exp.expense_date || new Date().toISOString().split('T')[0]);
     setExpenseError(null);
+    setShowServiceDropdown(false);
     setExpenseModalVisible(true);
   };
 
@@ -326,6 +554,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
     setSelectedServiceId(svc.id);
     setExpenseName(svc.service_name);
     setExpenseAmount(String(svc.cost_price));
+    setShowServiceDropdown(false);
   };
 
   const saveEventMutation = useMutation({
@@ -336,9 +565,10 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
           id: editingEvent?.id,
           ...validated
         });
-        return;
+        return { eventId: editingEvent?.id, paymentStatus: validated.payment_status as EventPaymentStatus };
       }
       if (editingEvent?.id) {
+        await saveMobileFallbackPaymentStatus(editingEvent.id, validated.payment_status);
         const { error } = await supabase
           .from('events')
           .update({ ...validated, updated_at: new Date().toISOString() })
@@ -348,7 +578,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
             if (validated.customer_contacts.length > 1) {
               throw new Error('Please run supabase/upgrade_v3_area_city_contacts.sql in Supabase SQL Editor to store multiple customer phone numbers.');
             }
-            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, ...legacyPayload } = validated;
+            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, payment_status: _ps, ...legacyPayload } = validated;
             const retry = await supabase
               .from('events')
               .update({ ...legacyPayload, updated_at: new Date().toISOString() })
@@ -358,23 +588,35 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
             throw error;
           }
         }
+        return { eventId: editingEvent.id, paymentStatus: validated.payment_status as EventPaymentStatus };
       } else {
-        const { error } = await supabase.from('events').insert([validated]);
+        const { data, error } = await supabase.from('events').insert([validated]).select('id').single();
         if (error) {
           if (isMissingColumnError(error)) {
             if (validated.customer_contacts.length > 1) {
               throw new Error('Please run supabase/upgrade_v3_area_city_contacts.sql in Supabase SQL Editor to store multiple customer phone numbers.');
             }
-            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, ...legacyPayload } = validated;
-            const retry = await supabase.from('events').insert([legacyPayload]);
+            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, payment_status: _ps, ...legacyPayload } = validated;
+            const retry = await supabase.from('events').insert([legacyPayload]).select('id').single();
             if (retry.error) throw retry.error;
+            if (retry.data?.id) {
+              await saveMobileFallbackPaymentStatus(retry.data.id, validated.payment_status);
+            }
+            return { eventId: retry.data?.id, paymentStatus: validated.payment_status as EventPaymentStatus };
           } else {
             throw error;
           }
         }
+        if (data?.id) {
+          await saveMobileFallbackPaymentStatus(data.id, validated.payment_status);
+        }
+        return { eventId: data?.id, paymentStatus: validated.payment_status as EventPaymentStatus };
       }
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
+      if (res?.eventId && res.paymentStatus) {
+        setFallbackPaymentMap((prev) => ({ ...prev, [res.eventId]: res.paymentStatus }));
+      }
       queryClient.invalidateQueries();
       setModalVisible(false);
       setEditingEvent(null);
@@ -639,6 +881,110 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
     }
   });
 
+  const updatePaymentStatusMutation = useMutation({
+    mutationFn: async ({ ev, nextPaymentStatus }: { ev: EventRecord; nextPaymentStatus: EventPaymentStatus }) => {
+      await saveMobileFallbackPaymentStatus(ev.id, nextPaymentStatus);
+      const nextEventStatus =
+        nextPaymentStatus === 'Pending' && ev.status === 'Completed'
+          ? 'Not Completed'
+          : ev.status;
+
+      if (!isLiveSupabase) {
+        mobileStore.saveEvent({
+          id: ev.id,
+          payment_status: nextPaymentStatus,
+          status: nextEventStatus
+        });
+        return { eventId: ev.id, nextPaymentStatus };
+      }
+
+      const { error } = await supabase
+        .from('events')
+        .update({ payment_status: nextPaymentStatus, status: nextEventStatus } as any)
+        .eq('id', ev.id);
+
+      if (error) {
+        if (isMissingColumnError(error)) {
+          if (nextEventStatus !== ev.status) {
+            const retry = await supabase.from('events').update({ status: nextEventStatus }).eq('id', ev.id);
+            if (retry.error) throw retry.error;
+          }
+        } else {
+          throw error;
+        }
+      }
+      return { eventId: ev.id, nextPaymentStatus };
+    },
+    onSuccess: ({ eventId, nextPaymentStatus }) => {
+      setFallbackPaymentMap((prev) => ({ ...prev, [eventId]: nextPaymentStatus }));
+      setShowDetailPaymentDropdown(false);
+      queryClient.invalidateQueries();
+    }
+  });
+
+  const handleMarkAsComplete = async (ev: EventRecord) => {
+    setVerificationState({
+      phase: 'checking',
+      eventName: ev.name,
+      message: PAYMENT_CHECK_MESSAGES.checking
+    });
+
+    try {
+      const checkPaymentPromise = (async (): Promise<EventPaymentStatus> => {
+        if (!isLiveSupabase) {
+          const latest = mobileStore.getEvents().find((item) => item.id === ev.id) || ev;
+          return resolveMobileEventPaymentStatus(latest, fallbackPaymentMap);
+        }
+        const { data, error } = await supabase
+          .from('events')
+          .select('*')
+          .eq('id', ev.id)
+          .maybeSingle();
+        if (error || !data) {
+          return resolveMobileEventPaymentStatus(ev, fallbackPaymentMap);
+        }
+        return resolveMobileEventPaymentStatus(data as EventRecord, fallbackPaymentMap);
+      })();
+
+      const [resolvedPayment] = await Promise.all([
+        checkPaymentPromise,
+        new Promise((resolve) => setTimeout(resolve, 650))
+      ]);
+
+      if (resolvedPayment !== 'Completed') {
+        setVerificationState({
+          phase: 'error',
+          eventName: ev.name,
+          message: PAYMENT_CHECK_MESSAGES.pendingError
+        });
+        return;
+      }
+
+      if (!isLiveSupabase) {
+        mobileStore.saveEvent({ id: ev.id, status: 'Completed', payment_status: 'Completed' });
+      } else {
+        const { error } = await supabase
+          .from('events')
+          .update({ status: 'Completed' })
+          .eq('id', ev.id);
+        if (error) throw error;
+      }
+
+      queryClient.invalidateQueries();
+      setVerificationState({
+        phase: 'success',
+        eventName: ev.name,
+        message: PAYMENT_CHECK_MESSAGES.success
+      });
+    } catch (err: any) {
+      setVerificationState({
+        phase: 'error',
+        eventName: ev.name,
+        message: err?.message || 'Failed to verify payment status.'
+      });
+    }
+  };
+
   const handleSaveEvent = () => {
     try {
       const effectiveEndDate = eventType === 'TICKETED' ? eventStartDate : eventEndDate;
@@ -659,6 +1005,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
         city: city.trim(),
         location: eventType === 'TICKETED' ? venueNameInput.trim() : '',
         budget: budget.trim() === '' ? 0 : Number(budget),
+        payment_status: paymentStatus,
         status: isCompleted ? 'Completed' : 'Not Completed'
       });
       saveEventMutation.mutate(validated);
@@ -1065,6 +1412,40 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                 </View>
                 <Text style={styles.budgetText}>{formatCurrencyINR(item.budget)}</Text>
               </View>
+
+              {(() => {
+                const evPayment = resolveMobileEventPaymentStatus(item, fallbackPaymentMap);
+                const isPaymentDone = evPayment === 'Completed';
+                return (
+                  <View style={styles.cardPaymentRow}>
+                    <View
+                      style={[
+                        styles.paymentPill,
+                        { backgroundColor: isPaymentDone ? '#ECFDF5' : '#FEF3C7' }
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.paymentPillText,
+                          { color: isPaymentDone ? '#047857' : '#92400E' }
+                        ]}
+                      >
+                        Payment: {evPayment}
+                      </Text>
+                    </View>
+                    {item.status !== 'Completed' ? (
+                      <TouchableOpacity
+                        style={styles.cardMarkCompleteBtn}
+                        onPress={() => handleMarkAsComplete(item)}
+                        activeOpacity={0.8}
+                      >
+                        <CheckCircle2 size={12} color="#FFFFFF" />
+                        <Text style={styles.cardMarkCompleteText}>Mark as Complete</Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+                );
+              })()}
             </TouchableOpacity>
           );
         }}
@@ -1256,22 +1637,285 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                         {selectedEvent.status}
                       </Text>
                     </View>
+                    <View style={{ marginTop: 4 }}>
+                      <Text style={styles.infoLabel}>Payment Status:</Text>
+                      {(() => {
+                        const curPayStatus = resolveMobileEventPaymentStatus(selectedEvent, fallbackPaymentMap);
+                        return (
+                          <View style={{ marginTop: 4 }}>
+                            <TouchableOpacity
+                              style={[
+                                styles.dropdownTrigger,
+                                showDetailPaymentDropdown && styles.dropdownTriggerOpen
+                              ]}
+                              onPress={() => setShowDetailPaymentDropdown(!showDetailPaymentDropdown)}
+                              activeOpacity={0.75}
+                            >
+                              <Text
+                                style={[
+                                  styles.dropdownTriggerText,
+                                  { color: curPayStatus === 'Completed' ? '#047857' : '#92400E', fontWeight: '800' }
+                                ]}
+                              >
+                                {curPayStatus}
+                              </Text>
+                              {showDetailPaymentDropdown ? (
+                                <ChevronUp size={16} color={colors.textSecondary} />
+                              ) : (
+                                <ChevronDown size={16} color={colors.textSecondary} />
+                              )}
+                            </TouchableOpacity>
+                            {showDetailPaymentDropdown && (
+                              <View style={styles.dropdownMenu}>
+                                {(['Pending', 'Completed'] as EventPaymentStatus[]).map((opt, idx) => (
+                                  <TouchableOpacity
+                                    key={opt}
+                                    style={[
+                                      styles.dropdownOptionRow,
+                                      curPayStatus === opt && styles.dropdownOptionRowActive,
+                                      idx === 1 && { borderBottomWidth: 0 }
+                                    ]}
+                                    onPress={() =>
+                                      updatePaymentStatusMutation.mutate({
+                                        ev: selectedEvent,
+                                        nextPaymentStatus: opt
+                                      })
+                                    }
+                                  >
+                                    <Text
+                                      style={[
+                                        styles.servicePickName,
+                                        curPayStatus === opt && { color: colors.primary, fontWeight: '700' }
+                                      ]}
+                                    >
+                                      {opt}
+                                    </Text>
+                                    {curPayStatus === opt && <Check size={15} color={colors.primary} />}
+                                  </TouchableOpacity>
+                                ))}
+                              </View>
+                            )}
+                          </View>
+                        );
+                      })()}
+                    </View>
                   </View>
+                </View>
+
+                {/* Event To-Do Lists Card */}
+                <View style={styles.detailCard}>
+                  <View style={styles.todoHeaderRow}>
+                    <View style={{ flex: 1 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <ListTodo size={15} color={colors.primary} />
+                        <Text style={styles.sectionTitle}>Event To-Do Lists</Text>
+                      </View>
+                      <Text style={styles.todoSubtext}>
+                        Tap any task to toggle between Pending and Completed.
+                      </Text>
+                    </View>
+                    <View style={styles.countBadge}>
+                      <Text style={styles.countBadgeText}>
+                        {todoLists.reduce((acc, l) => acc + l.items.filter((i) => i.status === 'Completed').length, 0)}/
+                        {todoLists.reduce((acc, l) => acc + l.items.length, 0)} Done
+                      </Text>
+                    </View>
+                  </View>
+
+                  {todoSavedBanner ? (
+                    <View style={styles.todoSavedBanner}>
+                      <Text style={styles.todoSavedText}>{todoSavedBanner}</Text>
+                    </View>
+                  ) : null}
+
+                  {todoError ? (
+                    <View style={[styles.errorBox, { marginTop: 8, marginBottom: 0 }]}>
+                      <Text style={styles.errorText}>{todoError}</Text>
+                    </View>
+                  ) : null}
+
+                  <View style={styles.todoCreateRow}>
+                    <TextInput
+                      style={styles.todoListInput}
+                      placeholder="New to-do list name (e.g. Stage Setup)..."
+                      placeholderTextColor={colors.textMuted}
+                      value={newTodoListTitle}
+                      onChangeText={setNewTodoListTitle}
+                    />
+                    <TouchableOpacity
+                      style={[styles.todoCreateBtn, persistTodoListsMutation.isPending && { opacity: 0.6 }]}
+                      disabled={persistTodoListsMutation.isPending}
+                      onPress={handleCreateTodoList}
+                    >
+                      <Plus size={14} color="#FFFFFF" />
+                      <Text style={styles.todoCreateBtnText}>Create</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {todoLists.length === 0 ? (
+                    <View style={styles.todoEmptyBox}>
+                      <Text style={styles.emptyCardText}>
+                        No to-do lists created yet. Create a list above to track tasks.
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={{ gap: 10, marginTop: 10 }}>
+                      {todoLists.map((list) => {
+                        const doneCount = list.items.filter((i) => i.status === 'Completed').length;
+                        const totalCount = list.items.length;
+                        const allDone = totalCount > 0 && doneCount === totalCount;
+                        return (
+                          <View key={list.id} style={styles.todoListBox}>
+                            <View style={styles.todoListHeader}>
+                              <View style={{ flex: 1 }}>
+                                <Text style={styles.todoListTitle}>{list.title}</Text>
+                                <Text style={styles.todoListMeta}>
+                                  {doneCount} of {totalCount} completed
+                                </Text>
+                              </View>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                <View
+                                  style={[
+                                    styles.todoProgressPill,
+                                    { backgroundColor: allDone ? '#DCFCE7' : '#FEF3C7' }
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.todoProgressText,
+                                      { color: allDone ? '#15803D' : '#92400E' }
+                                    ]}
+                                  >
+                                    {allDone ? 'Completed' : `${doneCount}/${totalCount}`}
+                                  </Text>
+                                </View>
+                                <TouchableOpacity
+                                  onPress={() =>
+                                    Alert.alert('Delete To-Do List', `Remove "${list.title}"?`, [
+                                      { text: 'Cancel', style: 'cancel' },
+                                      {
+                                        text: 'Delete',
+                                        style: 'destructive',
+                                        onPress: () => handleDeleteTodoList(list.id)
+                                      }
+                                    ])
+                                  }
+                                  style={{ padding: 2 }}
+                                >
+                                  <Trash2 size={14} color={colors.textMuted} />
+                                </TouchableOpacity>
+                              </View>
+                            </View>
+
+                            <View style={{ padding: 10, gap: 6 }}>
+                              {list.items.length === 0 ? (
+                                <Text style={styles.todoEmptyTasksText}>
+                                  No tasks yet. Add a task description below.
+                                </Text>
+                              ) : (
+                                list.items.map((item) => {
+                                  const isDone = item.status === 'Completed';
+                                  return (
+                                    <TouchableOpacity
+                                      key={item.id}
+                                      activeOpacity={0.75}
+                                      onPress={() => handleToggleTodoItem(list.id, item.id)}
+                                      style={[
+                                        styles.todoItemRow,
+                                        isDone && styles.todoItemRowDone
+                                      ]}
+                                    >
+                                      {isDone ? (
+                                        <CheckSquare size={17} color="#047857" />
+                                      ) : (
+                                        <Square size={17} color={colors.textMuted} />
+                                      )}
+                                      <Text
+                                        style={[
+                                          styles.todoItemDesc,
+                                          isDone && styles.todoItemDescDone
+                                        ]}
+                                      >
+                                        {item.description}
+                                      </Text>
+                                      <View
+                                        style={[
+                                          styles.todoStatusBadge,
+                                          { backgroundColor: isDone ? '#D1FAE5' : '#FEF3C7' }
+                                        ]}
+                                      >
+                                        <Text
+                                          style={[
+                                            styles.todoStatusText,
+                                            { color: isDone ? '#065F46' : '#92400E' }
+                                          ]}
+                                        >
+                                          {item.status}
+                                        </Text>
+                                      </View>
+                                      <TouchableOpacity
+                                        onPress={() => handleDeleteTodoItem(list.id, item.id)}
+                                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                      >
+                                        <X size={14} color={colors.textMuted} />
+                                      </TouchableOpacity>
+                                    </TouchableOpacity>
+                                  );
+                                })
+                              )}
+
+                              <View style={styles.todoAddTaskRow}>
+                                <TextInput
+                                  style={styles.todoTaskInput}
+                                  placeholder="Add task description..."
+                                  placeholderTextColor={colors.textMuted}
+                                  value={taskInputByListId[list.id] || ''}
+                                  onChangeText={(txt) =>
+                                    setTaskInputByListId((prev) => ({ ...prev, [list.id]: txt }))
+                                  }
+                                />
+                                <TouchableOpacity
+                                  style={[styles.todoAddTaskBtn, persistTodoListsMutation.isPending && { opacity: 0.6 }]}
+                                  disabled={persistTodoListsMutation.isPending}
+                                  onPress={() => handleAddTodoTask(list.id)}
+                                >
+                                  <Text style={styles.todoAddTaskBtnText}>+ Add</Text>
+                                </TouchableOpacity>
+                              </View>
+                            </View>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  )}
                 </View>
 
                 {/* Actions Row */}
                 <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
-                  <TouchableOpacity
-                    style={[styles.actionBtn, { backgroundColor: '#F3F4F6', flex: 1 }]}
-                    onPress={() => toggleStatusMutation.mutate({
-                      id: selectedEvent.id,
-                      newStatus: selectedEvent.status === 'Completed' ? 'Not Completed' : 'Completed'
-                    })}
-                  >
-                    <Text style={[styles.actionBtnText, { color: colors.textPrimary }]}>
-                      Mark {selectedEvent.status === 'Completed' ? 'Pending' : 'Completed'}
-                    </Text>
-                  </TouchableOpacity>
+                  {selectedEvent.status !== 'Completed' ? (
+                    <TouchableOpacity
+                      style={[styles.actionBtn, { backgroundColor: '#047857', flex: 1 }]}
+                      onPress={() => handleMarkAsComplete(selectedEvent)}
+                      activeOpacity={0.8}
+                    >
+                      <CheckCircle2 size={14} color="#FFFFFF" />
+                      <Text style={[styles.actionBtnText, { color: '#FFFFFF' }]}>
+                        Mark as Complete
+                      </Text>
+                    </TouchableOpacity>
+                  ) : (
+                    <TouchableOpacity
+                      style={[styles.actionBtn, { backgroundColor: '#F3F4F6', flex: 1 }]}
+                      onPress={() => toggleStatusMutation.mutate({
+                        id: selectedEvent.id,
+                        newStatus: 'Not Completed'
+                      })}
+                    >
+                      <Text style={[styles.actionBtnText, { color: colors.textPrimary }]}>
+                        Mark Not Completed
+                      </Text>
+                    </TouchableOpacity>
+                  )}
 
                   <TouchableOpacity
                     style={[styles.actionBtn, { backgroundColor: '#FEF2F2', flex: 1, borderColor: colors.primary, borderWidth: 1 }]}
@@ -1695,6 +2339,10 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                 </View>
               </ScrollView>
             )}
+            <PaymentVerificationModal
+              state={verificationState}
+              onClose={() => setVerificationState(null)}
+            />
           </View>
         </Modal>
       )}
@@ -1941,10 +2589,71 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                 </>
               )}
 
+              {/* Payment Status Dropdown */}
+              <Text style={styles.inputLabel}>Payment Status *</Text>
+              <TouchableOpacity
+                style={[styles.dropdownTrigger, showModalPaymentDropdown && styles.dropdownTriggerOpen]}
+                onPress={() => setShowModalPaymentDropdown(!showModalPaymentDropdown)}
+                activeOpacity={0.75}
+              >
+                <Text
+                  style={[
+                    styles.dropdownTriggerText,
+                    { color: paymentStatus === 'Completed' ? '#047857' : '#92400E', fontWeight: '800' }
+                  ]}
+                >
+                  {paymentStatus}
+                </Text>
+                {showModalPaymentDropdown ? (
+                  <ChevronUp size={16} color={colors.textSecondary} />
+                ) : (
+                  <ChevronDown size={16} color={colors.textSecondary} />
+                )}
+              </TouchableOpacity>
+              {showModalPaymentDropdown && (
+                <View style={styles.dropdownMenu}>
+                  {(['Pending', 'Completed'] as EventPaymentStatus[]).map((opt, idx) => (
+                    <TouchableOpacity
+                      key={opt}
+                      style={[
+                        styles.dropdownOptionRow,
+                        paymentStatus === opt && styles.dropdownOptionRowActive,
+                        idx === 1 && { borderBottomWidth: 0 }
+                      ]}
+                      onPress={() => {
+                        setPaymentStatus(opt);
+                        setShowModalPaymentDropdown(false);
+                        setFormError(null);
+                        if (opt === 'Pending' && isCompleted) {
+                          setIsCompleted(false);
+                        }
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.servicePickName,
+                          paymentStatus === opt && { color: colors.primary, fontWeight: '700' }
+                        ]}
+                      >
+                        {opt}
+                      </Text>
+                      {paymentStatus === opt && <Check size={15} color={colors.primary} />}
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              )}
+
               {/* Completion Toggle */}
               <TouchableOpacity
                 style={styles.statusToggleBox}
-                onPress={() => setIsCompleted(!isCompleted)}
+                onPress={() => {
+                  if (!isCompleted && paymentStatus !== 'Completed') {
+                    setFormError(PAYMENT_CHECK_MESSAGES.pendingError);
+                    return;
+                  }
+                  setFormError(null);
+                  setIsCompleted(!isCompleted);
+                }}
               >
                 <View>
                   <Text style={{ fontSize: 12, fontWeight: '700', color: colors.textPrimary }}>
@@ -2106,6 +2815,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                   onPress={() => {
                     setExpenseOption('CUSTOM');
                     setSelectedServiceId(null);
+                    setShowServiceDropdown(false);
                     if (!editingExpense) {
                       setExpenseName('');
                       setExpenseAmount('');
@@ -2123,47 +2833,93 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                 </TouchableOpacity>
               </View>
 
-              {/* Service Selection List when SERVICE_LINKED */}
-              {expenseOption === 'SERVICE_LINKED' && (
-                <View style={{ marginTop: 10 }}>
-                  <Text style={styles.inputLabel}>Choose Service *</Text>
-                  {services.length === 0 ? (
-                    <View style={styles.noServicesNotice}>
-                      <Text style={{ fontSize: 11, color: colors.textSecondary }}>
-                        No services added to this event yet. Add a service first or switch to Custom Expense.
-                      </Text>
-                    </View>
-                  ) : (
-                    <View style={{ gap: 6, marginTop: 4 }}>
-                      {services.map(svc => {
-                        const isSelected = selectedServiceId === svc.id;
-                        return (
-                          <TouchableOpacity
-                            key={svc.id}
-                            style={[
-                              styles.servicePickItem,
-                              isSelected && styles.servicePickItemActive
-                            ]}
-                            onPress={() => handleSelectExpenseService(svc)}
-                          >
+              {/* Service Selection Dropdown when SERVICE_LINKED */}
+              {expenseOption === 'SERVICE_LINKED' && (() => {
+                const selectedSvc = services.find((s) => s.id === selectedServiceId) || null;
+                return (
+                  <View style={{ marginTop: 10 }}>
+                    <Text style={styles.inputLabel}>Choose Service *</Text>
+                    {services.length === 0 ? (
+                      <View style={styles.noServicesNotice}>
+                        <Text style={{ fontSize: 11, color: colors.textSecondary }}>
+                          No services added to this event yet. Add a service first or switch to Custom Expense.
+                        </Text>
+                      </View>
+                    ) : (
+                      <View style={{ marginTop: 4 }}>
+                        <TouchableOpacity
+                          style={[
+                            styles.dropdownTrigger,
+                            showServiceDropdown && styles.dropdownTriggerOpen
+                          ]}
+                          onPress={() => setShowServiceDropdown((prev) => !prev)}
+                          activeOpacity={0.75}
+                        >
+                          <View style={{ flex: 1, marginRight: 8 }}>
                             <Text
                               style={[
-                                styles.servicePickName,
-                                isSelected && { color: colors.primary, fontWeight: '700' }
+                                styles.dropdownTriggerText,
+                                !selectedSvc && { color: colors.textMuted }
                               ]}
+                              numberOfLines={1}
                             >
-                              {svc.service_name}
+                              {selectedSvc
+                                ? `${selectedSvc.service_name} (Est. ${formatCurrencyINR(selectedSvc.cost_price)})`
+                                : '-- Select a Service --'}
                             </Text>
-                            <Text style={styles.servicePickCost}>
-                              Est. {formatCurrencyINR(svc.cost_price)}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-                  )}
-                </View>
-              )}
+                          </View>
+                          {showServiceDropdown ? (
+                            <ChevronUp size={16} color={colors.textSecondary} />
+                          ) : (
+                            <ChevronDown size={16} color={colors.textSecondary} />
+                          )}
+                        </TouchableOpacity>
+
+                        {showServiceDropdown && (
+                          <View style={styles.dropdownMenu}>
+                            <ScrollView
+                              nestedScrollEnabled
+                              keyboardShouldPersistTaps="handled"
+                              style={{ maxHeight: 190 }}
+                            >
+                              {services.map((svc, idx) => {
+                                const isSelected = selectedServiceId === svc.id;
+                                return (
+                                  <TouchableOpacity
+                                    key={svc.id}
+                                    style={[
+                                      styles.dropdownOptionRow,
+                                      isSelected && styles.dropdownOptionRowActive,
+                                      idx === services.length - 1 && { borderBottomWidth: 0 }
+                                    ]}
+                                    onPress={() => handleSelectExpenseService(svc)}
+                                  >
+                                    <View style={{ flex: 1, marginRight: 8 }}>
+                                      <Text
+                                        style={[
+                                          styles.servicePickName,
+                                          isSelected && { color: colors.primary, fontWeight: '700' }
+                                        ]}
+                                        numberOfLines={1}
+                                      >
+                                        {svc.service_name}
+                                      </Text>
+                                      <Text style={styles.servicePickCost}>
+                                        Est. {formatCurrencyINR(svc.cost_price)}
+                                      </Text>
+                                    </View>
+                                    {isSelected && <Check size={15} color={colors.primary} />}
+                                  </TouchableOpacity>
+                                );
+                              })}
+                            </ScrollView>
+                          </View>
+                        )}
+                      </View>
+                    )}
+                  </View>
+                );
+              })()}
 
               <Text style={styles.inputLabel}>Expense Name *</Text>
               <TextInput
@@ -2209,6 +2965,13 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
           </View>
         </View>
       </Modal>
+
+      {!selectedEvent && (
+        <PaymentVerificationModal
+          state={verificationState}
+          onClose={() => setVerificationState(null)}
+        />
+      )}
     </View>
   );
 };
@@ -2689,22 +3452,47 @@ const styles = StyleSheet.create({
     padding: 10,
     marginTop: 4
   },
-  servicePickItem: {
+  dropdownTrigger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    minHeight: 40,
+    backgroundColor: '#FFFFFF'
+  },
+  dropdownTriggerOpen: {
+    borderColor: colors.primary
+  },
+  dropdownTriggerText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: colors.textPrimary
+  },
+  dropdownMenu: {
+    marginTop: 4,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 6,
+    backgroundColor: '#FFFFFF',
+    overflow: 'hidden'
+  },
+  dropdownOptionRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    padding: 10,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: '#FFFFFF'
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F3F4F6'
   },
-  servicePickItemActive: {
-    borderColor: colors.primary,
+  dropdownOptionRowActive: {
     backgroundColor: '#FEF2F2'
   },
   servicePickName: { fontSize: 12, fontWeight: '600', color: colors.textPrimary },
-  servicePickCost: { fontSize: 11, fontWeight: '700', color: colors.textSecondary },
+  servicePickCost: { fontSize: 11, fontWeight: '600', color: colors.textSecondary, marginTop: 1 },
   saveButton: {
     backgroundColor: colors.primary,
     paddingVertical: 11,
@@ -2719,5 +3507,215 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     marginBottom: 8
   },
-  errorText: { color: colors.primary, fontSize: 11 }
+  errorText: { color: colors.primary, fontSize: 11 },
+  todoHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingBottom: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border
+  },
+  todoSubtext: {
+    fontSize: 11,
+    color: colors.textSecondary,
+    marginTop: 2
+  },
+  todoSavedBanner: {
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#A7F3D0'
+  },
+  todoSavedText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#047857'
+  },
+  todoCreateRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 10
+  },
+  todoListInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 12,
+    color: colors.textPrimary,
+    backgroundColor: '#FFFFFF'
+  },
+  todoCreateBtn: {
+    backgroundColor: colors.primary,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 6
+  },
+  todoCreateBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700'
+  },
+  todoEmptyBox: {
+    marginTop: 10,
+    paddingVertical: 14,
+    paddingHorizontal: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: colors.border,
+    backgroundColor: '#F9FAFB',
+    alignItems: 'center'
+  },
+  todoListBox: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 8,
+    backgroundColor: '#F9FAFB',
+    overflow: 'hidden'
+  },
+  todoListHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    backgroundColor: '#FFFFFF',
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border
+  },
+  todoListTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: colors.textPrimary
+  },
+  todoListMeta: {
+    fontSize: 10,
+    color: colors.textSecondary,
+    marginTop: 1
+  },
+  todoProgressPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 10
+  },
+  todoProgressText: {
+    fontSize: 10,
+    fontWeight: '800'
+  },
+  todoEmptyTasksText: {
+    fontSize: 11,
+    color: colors.textMuted,
+    fontStyle: 'italic',
+    textAlign: 'center',
+    paddingVertical: 6
+  },
+  todoItemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 8,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#FFFFFF'
+  },
+  todoItemRowDone: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0'
+  },
+  todoItemDesc: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+    color: colors.textPrimary
+  },
+  todoItemDescDone: {
+    textDecorationLine: 'line-through',
+    color: colors.textSecondary,
+    fontWeight: '500'
+  },
+  todoStatusBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4
+  },
+  todoStatusText: {
+    fontSize: 10,
+    fontWeight: '800'
+  },
+  todoAddTaskRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 4
+  },
+  todoTaskInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    fontSize: 12,
+    color: colors.textPrimary,
+    backgroundColor: '#FFFFFF'
+  },
+  todoAddTaskBtn: {
+    backgroundColor: '#222222',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 6
+  },
+  todoAddTaskBtnText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700'
+  },
+  cardPaymentRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#F3F4F6',
+    gap: 8
+  },
+  paymentPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 4
+  },
+  paymentPillText: {
+    fontSize: 10,
+    fontWeight: '800'
+  },
+  cardMarkCompleteBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#047857',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 5
+  },
+  cardMarkCompleteText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700'
+  }
 });

@@ -235,6 +235,8 @@ export const localStore = {
       budget: event.budget || 0,
       description: event.description || null,
       self_feedback: event.self_feedback || null,
+      todo_lists: event.todo_lists || [],
+      payment_status: event.payment_status || 'Pending',
       status: event.status || 'Not Completed',
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString()
@@ -457,6 +459,7 @@ export const localStore = {
     const newTx: FinanceTransaction = {
       id: 'ft_' + Date.now(),
       type: tx.type || 'CASH_IN',
+      account_type: tx.account_type || 'CASH',
       title: tx.title!,
       amount: Number(tx.amount) || 0,
       transaction_date: tx.transaction_date || new Date().toISOString().split('T')[0],
@@ -473,13 +476,35 @@ export const localStore = {
     setStore('bce_transactions', list);
   },
   getOpeningBalance: (): number => {
-    const val = getStore('bce_opening_balance', 0);
-    return Number(val) || 0;
+    const balances = localStore.getOpeningBalances();
+    return Number((balances.bank + balances.cash).toFixed(2));
   },
   saveOpeningBalance: (amount: number): number => {
     const safe = Number(amount) || 0;
+    const existing = localStore.getOpeningBalances();
     setStore('bce_opening_balance', safe);
+    setStore('bce_opening_balances', { bank: existing.bank, cash: safe });
     return safe;
+  },
+  getOpeningBalances: (): { bank: number; cash: number } => {
+    const stored = getStore<{ bank?: number; cash?: number } | null>('bce_opening_balances', null);
+    if (stored && typeof stored === 'object') {
+      return {
+        bank: Number(stored.bank) || 0,
+        cash: Number(stored.cash) || 0
+      };
+    }
+    const legacy = Number(getStore('bce_opening_balance', 0)) || 0;
+    return { bank: 0, cash: legacy };
+  },
+  saveOpeningBalances: (balances: { bank: number; cash: number }): { bank: number; cash: number } => {
+    const next = {
+      bank: Number(balances.bank) || 0,
+      cash: Number(balances.cash) || 0
+    };
+    setStore('bce_opening_balances', next);
+    setStore('bce_opening_balance', next.bank + next.cash);
+    return next;
   },
 
   getCalendarTasks: (): CalendarTask[] => getStore('calendar_tasks', []),

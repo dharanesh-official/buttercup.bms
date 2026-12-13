@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   StyleSheet,
   Text,
@@ -18,11 +18,20 @@ import {
   FinanceTransaction,
   FinanceTransactionSchema,
   FinanceTransactionType,
+  FinanceAccountType,
   EventRecord,
   EventExpense,
   calculateBCECashInHand,
+  normalizeFinanceAccountType,
+  isMissingColumnError,
   formatCurrencyINR
 } from '@buttercup/shared';
+import {
+  readMobileTxAccountMap,
+  saveMobileTxAccount,
+  readMobileOpeningBalances,
+  saveMobileOpeningBalances
+} from '../lib/bceFinanceFallback';
 import {
   Wallet,
   ArrowDownLeft,
@@ -36,18 +45,31 @@ import {
   Settings,
   Clock,
   ArrowUp,
-  ArrowDown
+  ArrowDown,
+  ChevronDown,
+  ChevronUp,
+  Check,
+  Landmark,
+  Banknote
 } from 'lucide-react-native';
 import { DatePickerField } from '../components/DatePickerField';
 
 export const BCEFinanceScreen: React.FC = () => {
   const queryClient = useQueryClient();
   const [activeFilter, setActiveFilter] = useState<'ALL' | 'CASH_IN' | 'CASH_OUT'>('ALL');
+  const [accountFilter, setAccountFilter] = useState<'ALL' | 'BANK' | 'CASH'>('ALL');
+  const [fallbackTxAccountMap, setFallbackTxAccountMap] = useState<Record<string, FinanceAccountType>>({});
+
+  useEffect(() => {
+    readMobileTxAccountMap().then(setFallbackTxAccountMap).catch(() => {});
+  }, []);
 
   // Modals state
   const [isTxModalOpen, setIsTxModalOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<FinanceTransaction | null>(null);
   const [txType, setTxType] = useState<FinanceTransactionType>('CASH_IN');
+  const [txAccountType, setTxAccountType] = useState<FinanceAccountType>('CASH');
+  const [showTxAccountDropdown, setShowTxAccountDropdown] = useState(false);
 
   const [txTitle, setTxTitle] = useState('');
   const [txAmount, setTxAmount] = useState('');
@@ -57,10 +79,12 @@ export const BCEFinanceScreen: React.FC = () => {
 
   // Opening Balance Modal
   const [isOpeningModalOpen, setIsOpeningModalOpen] = useState(false);
+  const [openingAccountType, setOpeningAccountType] = useState<FinanceAccountType>('BANK');
+  const [showOpeningDropdown, setShowOpeningDropdown] = useState(false);
   const [newOpeningBalance, setNewOpeningBalance] = useState('');
 
   // 1. Fetch BCE Transactions
-  const { data: transactions = [], isLoading: isTxLoading } = useQuery({
+  const { data: rawTransactions = [], isLoading: isTxLoading } = useQuery({
     queryKey: ['mobile-bce-transactions'],
     queryFn: async () => {
       if (!isLiveSupabase) return mobileStore.getBCETransactions();
@@ -72,6 +96,14 @@ export const BCEFinanceScreen: React.FC = () => {
       return (data || []) as FinanceTransaction[];
     }
   });
+
+  const transactions: FinanceTransaction[] = rawTransactions.map((tx) => ({
+    ...tx,
+    account_type:
+      tx.account_type === 'BANK' || tx.account_type === 'CASH'
+        ? tx.account_type
+        : fallbackTxAccountMap[tx.id] ?? 'CASH'
+  }));
 
   // 2. Fetch Events (for Event Income calculation)
   const { data: events = [] } = useQuery({
@@ -95,24 +127,38 @@ export const BCEFinanceScreen: React.FC = () => {
     }
   });
 
-  // 4. Fetch Opening Balance
-  const { data: openingBalance = 0 } = useQuery({
+  // 4. Fetch Opening Balances (Separate Bank & Cash)
+  const { data: openingBalances = { bank: 0, cash: 0 } } = useQuery({
     queryKey: ['mobile-bce-opening-balance'],
     queryFn: async () => {
-      if (!isLiveSupabase) return mobileStore.getOpeningBalance();
-      const { data, error } = await supabase
+      if (!isLiveSupabase) return mobileStore.getOpeningBalances();
+      const { data: defaultRow, error } = await supabase
         .from('bce_finance_settings')
-        .select('setting_value')
-        .eq('setting_key', 'opening_balance')
+        .select('*')
+        .eq('id', 'default')
         .maybeSingle();
-      if (error) return 0;
-      return Number(data?.setting_value) || 0;
+
+      if (!error && defaultRow) {
+        const row = defaultRow as any;
+        if (row.opening_bank_balance !== undefined || row.opening_cash_balance !== undefined) {
+          return {
+            bank: Number(row.opening_bank_balance) || 0,
+            cash: Number(row.opening_cash_balance) || 0
+          };
+        }
+        const fb = await readMobileOpeningBalances();
+        if (fb) return fb;
+        return { bank: 0, cash: Number(row.opening_balance) || 0 };
+      }
+
+      const fb = await readMobileOpeningBalances();
+      return fb ?? mobileStore.getOpeningBalances();
     }
   });
 
   // Consolidated Financial Totals
   const totals = calculateBCECashInHand(
-    openingBalance,
+    openingBalances,
     transactions,
     events,
     expenses
@@ -126,6 +172,7 @@ export const BCEFinanceScreen: React.FC = () => {
     mutationFn: async () => {
       const validated = FinanceTransactionSchema.parse({
         type: txType,
+        account_type: txAccountType,
         title: txTitle,
         amount: Number(txAmount),
         transaction_date: txDate,
@@ -137,29 +184,68 @@ export const BCEFinanceScreen: React.FC = () => {
           id: editingTx?.id,
           ...validated
         });
-        return { success: true };
+        return { txId: editingTx?.id, accountType: validated.account_type };
       }
 
       if (editingTx?.id) {
+        await saveMobileTxAccount(editingTx.id, validated.account_type);
         const { error } = await supabase
           .from('bce_transactions')
-          .update({ ...validated, updated_at: new Date().toISOString() })
+          .update({ ...validated, updated_at: new Date().toISOString() } as any)
           .eq('id', editingTx.id);
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            const { account_type: _at, ...legacyPayload } = validated;
+            const retry = await supabase
+              .from('bce_transactions')
+              .update({ ...legacyPayload, updated_at: new Date().toISOString() })
+              .eq('id', editingTx.id);
+            if (retry.error) throw retry.error;
+          } else {
+            throw error;
+          }
+        }
+        return { txId: editingTx.id, accountType: validated.account_type };
       } else {
-        const { error } = await supabase.from('bce_transactions').insert([validated]);
-        if (error) throw error;
+        const { data, error } = await supabase
+          .from('bce_transactions')
+          .insert([validated as any])
+          .select('id')
+          .single();
+        if (error) {
+          if (isMissingColumnError(error)) {
+            const { account_type: _at, ...legacyPayload } = validated;
+            const retry = await supabase
+              .from('bce_transactions')
+              .insert([legacyPayload])
+              .select('id')
+              .single();
+            if (retry.error) throw retry.error;
+            if (retry.data?.id) {
+              await saveMobileTxAccount(retry.data.id, validated.account_type);
+            }
+            return { txId: retry.data?.id, accountType: validated.account_type };
+          } else {
+            throw error;
+          }
+        }
+        if (data?.id) {
+          await saveMobileTxAccount(data.id, validated.account_type);
+        }
+        return { txId: data?.id, accountType: validated.account_type };
       }
-      return { success: true };
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
+      if (res?.txId && res.accountType) {
+        setFallbackTxAccountMap((prev) => ({ ...prev, [res.txId]: res.accountType }));
+      }
       queryClient.invalidateQueries({ queryKey: ['mobile-bce-transactions'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-bce-transactions'] });
       setIsTxModalOpen(false);
       resetTxForm();
     },
     onError: (err: any) => {
-      setTxError(err.message || 'Failed to save transaction');
+      setTxError(err?.errors?.[0]?.message || err?.message || 'Failed to save transaction');
     }
   });
 
@@ -179,20 +265,40 @@ export const BCEFinanceScreen: React.FC = () => {
     }
   });
 
-  // Save Opening Balance Mutation
+  // Save Opening Balance Mutation (Bank or Cash)
   const saveOpeningMutation = useMutation({
     mutationFn: async (val: number) => {
+      const nextBalances = {
+        bank: openingAccountType === 'BANK' ? val : openingBalances.bank,
+        cash: openingAccountType === 'CASH' ? val : openingBalances.cash
+      };
+      const totalOpening = nextBalances.bank + nextBalances.cash;
+      await saveMobileOpeningBalances(nextBalances);
+      mobileStore.saveOpeningBalances(nextBalances);
+
       if (!isLiveSupabase) {
-        mobileStore.saveOpeningBalance(val);
         return;
       }
+
       const { error } = await supabase
         .from('bce_finance_settings')
-        .upsert(
-          [{ setting_key: 'opening_balance', setting_value: String(val) }],
-          { onConflict: 'setting_key' }
-        );
-      if (error) throw error;
+        .upsert({
+          id: 'default',
+          opening_balance: totalOpening,
+          opening_bank_balance: nextBalances.bank,
+          opening_cash_balance: nextBalances.cash,
+          updated_at: new Date().toISOString()
+        } as any);
+
+      if (error && isMissingColumnError(error)) {
+        await supabase
+          .from('bce_finance_settings')
+          .upsert({
+            id: 'default',
+            opening_balance: totalOpening,
+            updated_at: new Date().toISOString()
+          });
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['mobile-bce-opening-balance'] });
@@ -203,6 +309,8 @@ export const BCEFinanceScreen: React.FC = () => {
 
   const resetTxForm = () => {
     setEditingTx(null);
+    setTxAccountType(accountFilter === 'BANK' ? 'BANK' : 'CASH');
+    setShowTxAccountDropdown(false);
     setTxTitle('');
     setTxAmount('');
     setTxDate(new Date().toISOString().split('T')[0]);
@@ -219,6 +327,8 @@ export const BCEFinanceScreen: React.FC = () => {
   const openEditTx = (tx: FinanceTransaction) => {
     setEditingTx(tx);
     setTxType(tx.type);
+    setTxAccountType(normalizeFinanceAccountType(tx.account_type));
+    setShowTxAccountDropdown(false);
     setTxTitle(tx.title);
     setTxAmount(String(tx.amount));
     setTxDate(tx.transaction_date);
@@ -228,12 +338,16 @@ export const BCEFinanceScreen: React.FC = () => {
   };
 
   const filteredTransactions = transactions.filter((t) => {
-    if (activeFilter === 'ALL') return true;
-    return t.type === activeFilter;
+    if (activeFilter !== 'ALL' && t.type !== activeFilter) return false;
+    const acc = normalizeFinanceAccountType(t.account_type);
+    if (accountFilter !== 'ALL' && acc !== accountFilter) return false;
+    return true;
   });
 
   const cashInCount = transactions.filter((t) => t.type === 'CASH_IN').length;
   const cashOutCount = transactions.filter((t) => t.type === 'CASH_OUT').length;
+  const bankTxCount = transactions.filter((t) => normalizeFinanceAccountType(t.account_type) === 'BANK').length;
+  const cashTxCount = transactions.filter((t) => normalizeFinanceAccountType(t.account_type) === 'CASH').length;
 
   return (
     <View style={styles.container}>
@@ -247,13 +361,18 @@ export const BCEFinanceScreen: React.FC = () => {
         <TouchableOpacity
           style={styles.openingBtn}
           onPress={() => {
-            setNewOpeningBalance(String(openingBalance));
+            const defaultAcc: FinanceAccountType = accountFilter === 'CASH' ? 'CASH' : 'BANK';
+            setOpeningAccountType(defaultAcc);
+            setShowOpeningDropdown(false);
+            setNewOpeningBalance(
+              String(defaultAcc === 'BANK' ? openingBalances.bank : openingBalances.cash)
+            );
             setIsOpeningModalOpen(true);
           }}
           activeOpacity={0.7}
         >
           <Settings size={13} color="#64748B" />
-          <Text style={styles.openingBtnText}>Opening: {formatCurrencyINR(openingBalance)}</Text>
+          <Text style={styles.openingBtnText}>Opening Balance</Text>
         </TouchableOpacity>
       </View>
 
@@ -307,6 +426,71 @@ export const BCEFinanceScreen: React.FC = () => {
           </View>
         </View>
 
+        {/* 2B. Separate Bank Balance & Cash Balance Cards */}
+        <View style={styles.accountBalancesGrid}>
+          {/* Bank Balance Card */}
+          <View style={styles.bankBalanceCard}>
+            <View style={styles.accountCardTop}>
+              <View style={styles.accountTitleWrap}>
+                <View style={[styles.accountIconCircle, { backgroundColor: '#E0E7FF' }]}>
+                  <Landmark size={15} color="#3730A3" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.bankCardLabel}>BANK BALANCE</Text>
+                  <Text style={styles.bankCardFormula}>
+                    Opening Bank + Bank In − Bank Out
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.bankBalanceVal}>
+                {formatCurrencyINR(totals.bankBalance)}
+              </Text>
+            </View>
+            <View style={styles.accountBreakdownRow}>
+              <Text style={styles.accountSubStat}>
+                Open: {formatCurrencyINR(totals.openingBankBalance)}
+              </Text>
+              <Text style={[styles.accountSubStat, { color: '#059669' }]}>
+                In: +{formatCurrencyINR(totals.bankCashIn)}
+              </Text>
+              <Text style={[styles.accountSubStat, { color: '#DC2626' }]}>
+                Out: -{formatCurrencyINR(totals.bankCashOut)}
+              </Text>
+            </View>
+          </View>
+
+          {/* Cash Balance Card */}
+          <View style={styles.cashBalanceCard}>
+            <View style={styles.accountCardTop}>
+              <View style={styles.accountTitleWrap}>
+                <View style={[styles.accountIconCircle, { backgroundColor: '#FEF3C7' }]}>
+                  <Banknote size={15} color="#92400E" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.cashCardLabel}>CASH BALANCE</Text>
+                  <Text style={styles.cashCardFormula}>
+                    Opening Cash + Cash In − Cash Out
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.cashBalanceVal}>
+                {formatCurrencyINR(totals.cashBalance)}
+              </Text>
+            </View>
+            <View style={styles.accountBreakdownRow}>
+              <Text style={styles.accountSubStat}>
+                Open: {formatCurrencyINR(totals.openingCashBalance)}
+              </Text>
+              <Text style={[styles.accountSubStat, { color: '#059669' }]}>
+                In: +{formatCurrencyINR(totals.cashCashIn)}
+              </Text>
+              <Text style={[styles.accountSubStat, { color: '#DC2626' }]}>
+                Out: -{formatCurrencyINR(totals.cashCashOut)}
+              </Text>
+            </View>
+          </View>
+        </View>
+
         {/* 3. Action Buttons: Record Cash In / Out */}
         <View style={styles.actionRow}>
           <TouchableOpacity
@@ -328,7 +512,44 @@ export const BCEFinanceScreen: React.FC = () => {
           </TouchableOpacity>
         </View>
 
-        {/* 4. Filter Pills */}
+        {/* 4. Separate Bank / Cash Account Ledger Filter Pills */}
+        <View style={styles.filterBar}>
+          <TouchableOpacity
+            style={[styles.filterPill, accountFilter === 'ALL' && styles.filterPillActive]}
+            onPress={() => setAccountFilter('ALL')}
+            activeOpacity={0.7}
+          >
+            <Text
+              style={[styles.filterPillText, accountFilter === 'ALL' && styles.filterPillTextActive]}
+            >
+              All ({transactions.length})
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.filterPill, accountFilter === 'BANK' && styles.filterPillActive]}
+            onPress={() => setAccountFilter('BANK')}
+            activeOpacity={0.7}
+          >
+            <Text
+              style={[styles.filterPillText, accountFilter === 'BANK' && { color: '#3730A3' }]}
+            >
+              Bank ({bankTxCount})
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.filterPill, accountFilter === 'CASH' && styles.filterPillActive]}
+            onPress={() => setAccountFilter('CASH')}
+            activeOpacity={0.7}
+          >
+            <Text
+              style={[styles.filterPillText, accountFilter === 'CASH' && { color: '#92400E' }]}
+            >
+              Cash ({cashTxCount})
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* 4B. Cash In / Out Type Filter Pills */}
         <View style={styles.filterBar}>
           <TouchableOpacity
             style={[styles.filterPill, activeFilter === 'ALL' && styles.filterPillActive]}
@@ -396,7 +617,31 @@ export const BCEFinanceScreen: React.FC = () => {
                     </View>
 
                     <View style={{ flex: 1, marginLeft: 10 }}>
-                      <Text style={styles.txTitle} numberOfLines={1}>{tx.title}</Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text style={[styles.txTitle, { flex: 1 }]} numberOfLines={1}>{tx.title}</Text>
+                        <View
+                          style={[
+                            styles.txAccountBadge,
+                            normalizeFinanceAccountType(tx.account_type) === 'BANK'
+                              ? styles.txAccountBadgeBank
+                              : styles.txAccountBadgeCash
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.txAccountBadgeText,
+                              {
+                                color:
+                                  normalizeFinanceAccountType(tx.account_type) === 'BANK'
+                                    ? '#3730A3'
+                                    : '#92400E'
+                              }
+                            ]}
+                          >
+                            {normalizeFinanceAccountType(tx.account_type) === 'BANK' ? 'Bank' : 'Cash'}
+                          </Text>
+                        </View>
+                      </View>
                       <View style={styles.txMetaRow}>
                         <Clock size={11} color="#64748B" />
                         <Text style={styles.txMetaText}>{tx.transaction_date}</Text>
@@ -488,6 +733,58 @@ export const BCEFinanceScreen: React.FC = () => {
                 </TouchableOpacity>
               </View>
 
+              <Text style={styles.fieldLabel}>
+                {txType === 'CASH_IN'
+                  ? 'Deposit / Received Account (Bank / Cash) *'
+                  : 'Payment Account (Bank / Cash) *'}
+              </Text>
+              <TouchableOpacity
+                style={[styles.dropdownTrigger, showTxAccountDropdown && styles.dropdownTriggerOpen]}
+                onPress={() => setShowTxAccountDropdown(!showTxAccountDropdown)}
+                activeOpacity={0.75}
+              >
+                <Text style={styles.dropdownTriggerText}>
+                  {txAccountType === 'BANK' ? 'Bank' : 'Cash'}
+                </Text>
+                {showTxAccountDropdown ? (
+                  <ChevronUp size={16} color="#64748B" />
+                ) : (
+                  <ChevronDown size={16} color="#64748B" />
+                )}
+              </TouchableOpacity>
+              {showTxAccountDropdown && (
+                <View style={styles.dropdownMenu}>
+                  {([
+                    { value: 'BANK' as FinanceAccountType, label: 'Bank', hint: txType === 'CASH_IN' ? 'Deposited into Bank' : 'Paid through Bank' },
+                    { value: 'CASH' as FinanceAccountType, label: 'Cash', hint: txType === 'CASH_IN' ? 'Received as Cash' : 'Paid in Cash' }
+                  ]).map((opt, idx) => {
+                    const active = txAccountType === opt.value;
+                    return (
+                      <TouchableOpacity
+                        key={opt.value}
+                        style={[
+                          styles.dropdownOptionRow,
+                          active && styles.dropdownOptionRowActive,
+                          idx === 1 && { borderBottomWidth: 0 }
+                        ]}
+                        onPress={() => {
+                          setTxAccountType(opt.value);
+                          setShowTxAccountDropdown(false);
+                        }}
+                      >
+                        <View>
+                          <Text style={[styles.dropdownOptTitle, active && { color: colors.primary }]}>
+                            {opt.label}
+                          </Text>
+                          <Text style={styles.dropdownOptHint}>{opt.hint}</Text>
+                        </View>
+                        {active && <Check size={15} color={colors.primary} />}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
+
               <Text style={styles.fieldLabel}>Title *</Text>
               <TextInput
                 style={styles.textInput}
@@ -548,16 +845,69 @@ export const BCEFinanceScreen: React.FC = () => {
       {/* Opening Balance Modal */}
       <Modal visible={isOpeningModalOpen} transparent animationType="fade" onRequestClose={() => setIsOpeningModalOpen(false)}>
         <View style={styles.modalBackdrop}>
-          <View style={[styles.modalContainer, { maxHeight: '60%' }]}>
+          <View style={[styles.modalContainer, { maxHeight: '75%' }]}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Opening Cash Balance</Text>
+              <Text style={styles.modalTitle}>Opening Balance (Bank / Cash)</Text>
               <TouchableOpacity onPress={() => setIsOpeningModalOpen(false)}>
                 <X size={20} color="#0F172A" />
               </TouchableOpacity>
             </View>
 
-            <View style={{ marginVertical: 14 }}>
-              <Text style={styles.fieldLabel}>Opening Cash in Hand (₹) *</Text>
+            <View style={{ marginVertical: 10 }}>
+              <Text style={styles.fieldLabel}>Account Type (Bank / Cash) *</Text>
+              <TouchableOpacity
+                style={[styles.dropdownTrigger, showOpeningDropdown && styles.dropdownTriggerOpen]}
+                onPress={() => setShowOpeningDropdown(!showOpeningDropdown)}
+                activeOpacity={0.75}
+              >
+                <Text style={styles.dropdownTriggerText}>
+                  {openingAccountType === 'BANK' ? 'Bank' : 'Cash'}
+                </Text>
+                {showOpeningDropdown ? (
+                  <ChevronUp size={16} color="#64748B" />
+                ) : (
+                  <ChevronDown size={16} color="#64748B" />
+                )}
+              </TouchableOpacity>
+              {showOpeningDropdown && (
+                <View style={styles.dropdownMenu}>
+                  {([
+                    { value: 'BANK' as FinanceAccountType, label: 'Bank', hint: `Current: ${formatCurrencyINR(openingBalances.bank)}` },
+                    { value: 'CASH' as FinanceAccountType, label: 'Cash', hint: `Current: ${formatCurrencyINR(openingBalances.cash)}` }
+                  ]).map((opt, idx) => {
+                    const active = openingAccountType === opt.value;
+                    return (
+                      <TouchableOpacity
+                        key={opt.value}
+                        style={[
+                          styles.dropdownOptionRow,
+                          active && styles.dropdownOptionRowActive,
+                          idx === 1 && { borderBottomWidth: 0 }
+                        ]}
+                        onPress={() => {
+                          setOpeningAccountType(opt.value);
+                          setNewOpeningBalance(
+                            String(opt.value === 'BANK' ? openingBalances.bank : openingBalances.cash)
+                          );
+                          setShowOpeningDropdown(false);
+                        }}
+                      >
+                        <View>
+                          <Text style={[styles.dropdownOptTitle, active && { color: colors.primary }]}>
+                            {opt.label}
+                          </Text>
+                          <Text style={styles.dropdownOptHint}>{opt.hint}</Text>
+                        </View>
+                        {active && <Check size={15} color={colors.primary} />}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
+
+              <Text style={styles.fieldLabel}>
+                Opening {openingAccountType === 'BANK' ? 'Bank' : 'Cash'} Balance (₹) *
+              </Text>
               <TextInput
                 style={styles.textInput}
                 placeholder="e.g., 25000"
@@ -996,5 +1346,149 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: '#FFFFFF'
+  },
+  accountBalancesGrid: {
+    gap: 10
+  },
+  bankBalanceCard: {
+    backgroundColor: '#EEF2FF',
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+    borderRadius: 12,
+    padding: 12
+  },
+  cashBalanceCard: {
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 12,
+    padding: 12
+  },
+  accountCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8
+  },
+  accountTitleWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1
+  },
+  accountIconCircle: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    justifyContent: 'center',
+    alignItems: 'center'
+  },
+  bankCardLabel: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#312E81'
+  },
+  bankCardFormula: {
+    fontSize: 10,
+    color: '#4338CA'
+  },
+  bankBalanceVal: {
+    fontSize: 16,
+    fontWeight: '900',
+    color: '#3730A3'
+  },
+  cashCardLabel: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#78350F'
+  },
+  cashCardFormula: {
+    fontSize: 10,
+    color: '#B45309'
+  },
+  cashBalanceVal: {
+    fontSize: 16,
+    fontWeight: '900',
+    color: '#92400E'
+  },
+  accountBreakdownRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(15,23,42,0.08)'
+  },
+  accountSubStat: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#475569'
+  },
+  txAccountBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 4,
+    borderWidth: 1
+  },
+  txAccountBadgeBank: {
+    backgroundColor: '#EEF2FF',
+    borderColor: '#C7D2FE'
+  },
+  txAccountBadgeCash: {
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A'
+  },
+  txAccountBadgeText: {
+    fontSize: 9,
+    fontWeight: '800'
+  },
+  dropdownTrigger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    backgroundColor: '#F8FAFC'
+  },
+  dropdownTriggerOpen: {
+    borderColor: colors.primary
+  },
+  dropdownTriggerText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0F172A'
+  },
+  dropdownMenu: {
+    marginTop: 4,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    overflow: 'hidden'
+  },
+  dropdownOptionRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9'
+  },
+  dropdownOptionRowActive: {
+    backgroundColor: '#FEF2F2'
+  },
+  dropdownOptTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0F172A'
+  },
+  dropdownOptHint: {
+    fontSize: 10,
+    color: '#64748B',
+    marginTop: 1
   }
 });

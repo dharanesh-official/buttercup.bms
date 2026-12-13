@@ -5,11 +5,20 @@ import {
   FinanceTransaction,
   FinanceTransactionSchema,
   FinanceTransactionType,
+  FinanceAccountType,
   EventRecord,
   EventExpense,
   calculateBCECashInHand,
+  normalizeFinanceAccountType,
+  isMissingColumnError,
   formatCurrencyINR
 } from '@buttercup/shared';
+import {
+  getFallbackTxAccount,
+  saveFallbackTxAccount,
+  readFallbackOpeningBalances,
+  saveFallbackOpeningBalances
+} from '../lib/bceFinanceFallback';
 import { formatFriendlyError } from '../lib/security';
 import {
   Wallet,
@@ -26,6 +35,8 @@ import {
   X,
   Layers,
   Settings,
+  Landmark,
+  Banknote,
   TrendingUp,
   TrendingDown
 } from 'lucide-react';
@@ -36,6 +47,7 @@ export const BCEFinancePage: React.FC = () => {
 
   // Filter States
   const [activeTab, setActiveTab] = useState<'ALL' | 'CASH_IN' | 'CASH_OUT' | 'EVENTS'>('ALL');
+  const [accountFilter, setAccountFilter] = useState<'ALL' | 'BANK' | 'CASH'>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -43,9 +55,11 @@ export const BCEFinancePage: React.FC = () => {
   // Modal States
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [modalType, setModalType] = useState<FinanceTransactionType>('CASH_IN');
+  const [modalAccountType, setModalAccountType] = useState<FinanceAccountType>('CASH');
   const [editingTransaction, setEditingTransaction] = useState<FinanceTransaction | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [isOpeningBalanceModalOpen, setIsOpeningBalanceModalOpen] = useState(false);
+  const [openingAccountType, setOpeningAccountType] = useState<FinanceAccountType>('BANK');
 
   // Form Fields
   const [title, setTitle] = useState('');
@@ -69,7 +83,13 @@ export const BCEFinancePage: React.FC = () => {
         // Fallback to local store if table not yet migrated
         return localStore.getBCETransactions();
       }
-      return (data || []) as FinanceTransaction[];
+      return ((data || []) as FinanceTransaction[]).map((tx) => ({
+        ...tx,
+        account_type:
+          tx.account_type === 'BANK' || tx.account_type === 'CASH'
+            ? tx.account_type
+            : getFallbackTxAccount(tx.id) ?? 'CASH'
+      }));
     }
   });
 
@@ -109,26 +129,36 @@ export const BCEFinancePage: React.FC = () => {
     }
   });
 
-  // 4. Fetch Opening Balance Setting
-  const { data: openingBalance = 0 } = useQuery({
+  // 4. Fetch Opening Balances (Separate Bank & Cash)
+  const { data: openingBalances = { bank: 0, cash: 0 } } = useQuery({
     queryKey: ['bce-opening-balance'],
     queryFn: async () => {
-      if (!isLiveSupabase) return localStore.getOpeningBalance();
+      if (!isLiveSupabase) return localStore.getOpeningBalances();
       const { data, error } = await supabase
         .from('bce_finance_settings')
-        .select('opening_balance')
+        .select('*')
         .eq('id', 'default')
         .maybeSingle();
       if (error || !data) {
-        return localStore.getOpeningBalance();
+        const fb = readFallbackOpeningBalances();
+        return fb ?? localStore.getOpeningBalances();
       }
-      return Number(data.opening_balance) || 0;
+      const row = data as any;
+      if (row.opening_bank_balance !== undefined || row.opening_cash_balance !== undefined) {
+        return {
+          bank: Number(row.opening_bank_balance) || 0,
+          cash: Number(row.opening_cash_balance) || 0
+        };
+      }
+      const fb = readFallbackOpeningBalances();
+      if (fb) return fb;
+      return { bank: 0, cash: Number(row.opening_balance) || 0 };
     }
   });
 
   // Consolidated Financial Calculation
   const financeSummary = calculateBCECashInHand(
-    openingBalance,
+    openingBalances,
     transactions,
     events,
     eventExpenses
@@ -138,6 +168,7 @@ export const BCEFinancePage: React.FC = () => {
   const openAddModal = (type: FinanceTransactionType) => {
     setEditingTransaction(null);
     setModalType(type);
+    setModalAccountType(accountFilter === 'BANK' ? 'BANK' : 'CASH');
     setTitle('');
     setAmount('');
     setTransactionDate(new Date().toISOString().split('T')[0]);
@@ -149,6 +180,7 @@ export const BCEFinancePage: React.FC = () => {
   const openEditModal = (tx: FinanceTransaction) => {
     setEditingTransaction(tx);
     setModalType(tx.type);
+    setModalAccountType(normalizeFinanceAccountType(tx.account_type));
     setTitle(tx.title);
     setAmount(tx.amount.toString());
     setTransactionDate(tx.transaction_date);
@@ -162,6 +194,7 @@ export const BCEFinancePage: React.FC = () => {
     mutationFn: async () => {
       const validated = FinanceTransactionSchema.parse({
         type: modalType,
+        account_type: modalAccountType,
         title,
         amount: Number(amount),
         transaction_date: transactionDate,
@@ -177,25 +210,58 @@ export const BCEFinancePage: React.FC = () => {
       }
 
       if (editingTransaction) {
+        saveFallbackTxAccount(editingTransaction.id, validated.account_type);
         const { error } = await supabase
           .from('bce_transactions')
-          .update(validated)
+          .update(validated as any)
           .eq('id', editingTransaction.id);
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            const { account_type: _at, ...legacyPayload } = validated;
+            const retry = await supabase
+              .from('bce_transactions')
+              .update(legacyPayload)
+              .eq('id', editingTransaction.id);
+            if (retry.error) throw retry.error;
+          } else {
+            throw error;
+          }
+        }
         await logUserActivity('UPDATE', 'FINANCE', editingTransaction.id, {
           title: validated.title,
-          amount: validated.amount
+          amount: validated.amount,
+          account_type: validated.account_type
         });
       } else {
         const { data, error } = await supabase
           .from('bce_transactions')
-          .insert([validated])
+          .insert([validated as any])
           .select('id')
           .single();
-        if (error) throw error;
+        if (error) {
+          if (isMissingColumnError(error)) {
+            const { account_type: _at, ...legacyPayload } = validated;
+            const retry = await supabase
+              .from('bce_transactions')
+              .insert([legacyPayload])
+              .select('id')
+              .single();
+            if (retry.error) throw retry.error;
+            saveFallbackTxAccount(retry.data.id, validated.account_type);
+            await logUserActivity('CREATE', 'FINANCE', retry.data.id, {
+              title: validated.title,
+              amount: validated.amount,
+              account_type: validated.account_type
+            });
+            return;
+          }
+          throw error;
+        }
+        saveFallbackTxAccount(data.id, validated.account_type);
         await logUserActivity('CREATE', 'FINANCE', data.id, {
           title: validated.title,
-          amount: validated.amount
+          amount: validated.amount,
+          account_type: validated.account_type
         });
       }
     },
@@ -228,19 +294,40 @@ export const BCEFinancePage: React.FC = () => {
     }
   });
 
-  // Mutation: Save Opening Balance
+  // Mutation: Save Opening Balance (Bank or Cash)
   const saveOpeningBalanceMutation = useMutation({
     mutationFn: async () => {
       const parsedAmount = Number(openingBalanceInput) || 0;
+      const nextBalances = {
+        bank: openingAccountType === 'BANK' ? parsedAmount : openingBalances.bank,
+        cash: openingAccountType === 'CASH' ? parsedAmount : openingBalances.cash
+      };
+      const totalOpening = nextBalances.bank + nextBalances.cash;
+      saveFallbackOpeningBalances(nextBalances);
+      localStore.saveOpeningBalances(nextBalances);
+
       if (!isLiveSupabase) {
-        localStore.saveOpeningBalance(parsedAmount);
         return;
       }
+
       const { error } = await supabase
         .from('bce_finance_settings')
-        .upsert({ id: 'default', opening_balance: parsedAmount, updated_at: new Date().toISOString() });
-      if (error) {
-        localStore.saveOpeningBalance(parsedAmount);
+        .upsert({
+          id: 'default',
+          opening_balance: totalOpening,
+          opening_bank_balance: nextBalances.bank,
+          opening_cash_balance: nextBalances.cash,
+          updated_at: new Date().toISOString()
+        } as any);
+
+      if (error && isMissingColumnError(error)) {
+        await supabase
+          .from('bce_finance_settings')
+          .upsert({
+            id: 'default',
+            opening_balance: totalOpening,
+            updated_at: new Date().toISOString()
+          });
       }
     },
     onSuccess: () => {
@@ -255,6 +342,11 @@ export const BCEFinancePage: React.FC = () => {
     if (activeTab === 'CASH_IN' && tx.type !== 'CASH_IN') return false;
     if (activeTab === 'CASH_OUT' && tx.type !== 'CASH_OUT') return false;
 
+    // Account filter (Bank vs Cash separate history)
+    const txAccount = normalizeFinanceAccountType(tx.account_type);
+    if (accountFilter === 'BANK' && txAccount !== 'BANK') return false;
+    if (accountFilter === 'CASH' && txAccount !== 'CASH') return false;
+
     // Search filter
     const term = searchTerm.toLowerCase();
     const matchesSearch =
@@ -268,6 +360,9 @@ export const BCEFinancePage: React.FC = () => {
 
     return true;
   });
+
+  const bankTxCount = transactions.filter((t) => normalizeFinanceAccountType(t.account_type) === 'BANK').length;
+  const cashTxCount = transactions.filter((t) => normalizeFinanceAccountType(t.account_type) === 'CASH').length;
 
   const isDeficit = financeSummary.currentCashInHand < 0;
 
@@ -289,11 +384,15 @@ export const BCEFinancePage: React.FC = () => {
         <div className="flex items-center gap-2">
           <button
             onClick={() => {
-              setOpeningBalanceInput(openingBalance.toString());
+              const defaultAcc: FinanceAccountType = accountFilter === 'CASH' ? 'CASH' : 'BANK';
+              setOpeningAccountType(defaultAcc);
+              setOpeningBalanceInput(
+                (defaultAcc === 'BANK' ? openingBalances.bank : openingBalances.cash).toString()
+              );
               setIsOpeningBalanceModalOpen(true);
             }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#E5E7EB] text-[#222222] hover:bg-gray-50 text-xs font-medium rounded-sm transition-colors"
-            title="Configure Opening Cash Balance"
+            title="Configure Opening Bank & Cash Balance"
           >
             <Settings className="w-3.5 h-3.5 text-[#6B7280]" />
             <span>Opening Balance</span>
@@ -358,7 +457,7 @@ export const BCEFinancePage: React.FC = () => {
 
           <div className="mt-4 pt-3 border-t border-gray-200/60 text-[11px] text-[#4B5563] space-y-1">
             <div className="flex justify-between">
-              <span>Opening Cash:</span>
+              <span>Opening Total (Bank + Cash):</span>
               <span className="font-semibold text-[#222222]">{formatCurrencyINR(financeSummary.openingBalance)}</span>
             </div>
             <div className="flex justify-between">
@@ -451,6 +550,91 @@ export const BCEFinancePage: React.FC = () => {
         </div>
       </div>
 
+      {/* Separate Bank Balance & Cash Balance Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* Bank Balance Card */}
+        <div className="bg-indigo-50/60 border border-indigo-200 rounded-sm p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center">
+                <Landmark className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-xs font-bold uppercase tracking-wider text-indigo-950">
+                  Bank Balance
+                </h2>
+                <p className="text-[10px] text-indigo-700">
+                  Opening Bank Balance + Bank Cash In − Bank Cash Out
+                </p>
+              </div>
+            </div>
+            <span
+              className={`text-xl font-extrabold ${
+                financeSummary.bankBalance >= 0 ? 'text-indigo-800' : 'text-[#C62828]'
+              }`}
+            >
+              {formatCurrencyINR(financeSummary.bankBalance)}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 pt-2 border-t border-indigo-200/70 text-[11px]">
+            <div>
+              <span className="text-indigo-700/80 block text-[10px] uppercase">Opening Bank</span>
+              <span className="font-bold text-indigo-950">{formatCurrencyINR(financeSummary.openingBankBalance)}</span>
+            </div>
+            <div>
+              <span className="text-emerald-700 block text-[10px] uppercase">Bank Cash In</span>
+              <span className="font-bold text-emerald-700">+{formatCurrencyINR(financeSummary.bankCashIn)}</span>
+            </div>
+            <div>
+              <span className="text-[#C62828] block text-[10px] uppercase">Bank Cash Out</span>
+              <span className="font-bold text-[#C62828]">-{formatCurrencyINR(financeSummary.bankCashOut)}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Cash Balance Card */}
+        <div className="bg-amber-50/60 border border-amber-200 rounded-sm p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-full bg-amber-100 text-amber-800 flex items-center justify-center">
+                <Banknote className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-xs font-bold uppercase tracking-wider text-amber-950">
+                  Cash Balance
+                </h2>
+                <p className="text-[10px] text-amber-800">
+                  Opening Cash Balance + Cash In − Cash Out
+                </p>
+              </div>
+            </div>
+            <span
+              className={`text-xl font-extrabold ${
+                financeSummary.cashBalance >= 0 ? 'text-amber-900' : 'text-[#C62828]'
+              }`}
+            >
+              {formatCurrencyINR(financeSummary.cashBalance)}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 pt-2 border-t border-amber-200/70 text-[11px]">
+            <div>
+              <span className="text-amber-800/80 block text-[10px] uppercase">Opening Cash</span>
+              <span className="font-bold text-amber-950">{formatCurrencyINR(financeSummary.openingCashBalance)}</span>
+            </div>
+            <div>
+              <span className="text-emerald-700 block text-[10px] uppercase">Cash In</span>
+              <span className="font-bold text-emerald-700">+{formatCurrencyINR(financeSummary.cashCashIn)}</span>
+            </div>
+            <div>
+              <span className="text-[#C62828] block text-[10px] uppercase">Cash Out</span>
+              <span className="font-bold text-[#C62828]">-{formatCurrencyINR(financeSummary.cashCashOut)}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Formula Explanation Callout */}
       <div className="bg-white border border-[#E5E7EB] p-3 rounded-sm text-xs text-[#4B5563] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -513,9 +697,19 @@ export const BCEFinancePage: React.FC = () => {
           </button>
         </div>
 
-        {/* Search & Date Filter Controls */}
+        {/* Account Separation Filter + Search Controls */}
         {activeTab !== 'EVENTS' && (
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={accountFilter}
+              onChange={(e) => setAccountFilter(e.target.value as 'ALL' | 'BANK' | 'CASH')}
+              aria-label="Filter transactions by Bank or Cash"
+              className="px-2.5 py-1 text-xs font-semibold border border-[#E5E7EB] bg-[#F9FAFB] rounded-sm text-[#222222] focus:outline-none focus:border-[#C62828]"
+            >
+              <option value="ALL">All Accounts ({transactions.length})</option>
+              <option value="BANK">Bank Ledger ({bankTxCount})</option>
+              <option value="CASH">Cash Ledger ({cashTxCount})</option>
+            </select>
             <div className="relative">
               <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
               <input
@@ -643,6 +837,7 @@ export const BCEFinancePage: React.FC = () => {
             <thead>
               <tr className="border-b border-[#E5E7EB] bg-[#F8F8F8] text-[#6B7280]">
                 <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Type</th>
+                <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Account</th>
                 <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Title / Reason</th>
                 <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Received From / Payee</th>
                 <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Date</th>
@@ -653,16 +848,17 @@ export const BCEFinancePage: React.FC = () => {
             <tbody className="divide-y divide-[#E5E7EB]">
               {filteredTransactions.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-gray-400">
+                  <td colSpan={7} className="py-12 text-center text-gray-400">
                     <p className="text-sm font-medium text-gray-500">No transactions recorded</p>
                     <p className="text-xs text-gray-400 mt-1">
-                      Use "Record Cash In" or "Record Cash Out" to log general business transactions.
+                      Use "Record Cash In" or "Record Cash Out" to log Bank or Cash transactions.
                     </p>
                   </td>
                 </tr>
               ) : (
                 filteredTransactions.map((tx) => {
                   const isCashIn = tx.type === 'CASH_IN';
+                  const isBank = normalizeFinanceAccountType(tx.account_type) === 'BANK';
                   return (
                     <tr key={tx.id} className="hover:bg-gray-50 transition-colors">
                       <td className="py-2.5 px-3">
@@ -684,6 +880,17 @@ export const BCEFinancePage: React.FC = () => {
                               <span>CASH OUT</span>
                             </>
                           )}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-xs font-bold text-[10px] border ${
+                            isBank
+                              ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {isBank ? 'Bank' : 'Cash'}
                         </span>
                       </td>
                       <td className="py-2.5 px-3 font-semibold text-[#222222]">{tx.title}</td>
@@ -764,6 +971,28 @@ export const BCEFinancePage: React.FC = () => {
                   <span>{formError}</span>
                 </div>
               )}
+
+              {/* Account Type Dropdown (Bank / Cash) */}
+              <div>
+                <label className="block text-xs font-medium text-[#222222] mb-1">
+                  {modalType === 'CASH_IN'
+                    ? 'Received Account (Bank / Cash) *'
+                    : 'Payment Account (Bank / Cash) *'}
+                </label>
+                <select
+                  value={modalAccountType}
+                  onChange={(e) => setModalAccountType(e.target.value as FinanceAccountType)}
+                  className="w-full px-3 py-1.5 bg-white border border-[#E5E7EB] text-xs font-semibold rounded-sm focus:outline-none focus:border-[#C62828]"
+                >
+                  <option value="BANK">Bank</option>
+                  <option value="CASH">Cash</option>
+                </select>
+                <p className="text-[10px] text-[#6B7280] mt-1">
+                  {modalType === 'CASH_IN'
+                    ? 'Select whether this amount was deposited into Bank or received as Cash.'
+                    : 'Select whether this expense was paid through Bank or Cash.'}
+                </p>
+              </div>
 
               {/* Title / Reason */}
               <div>
@@ -867,7 +1096,7 @@ export const BCEFinancePage: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-sm border border-[#E5E7EB] shadow-lg p-5 space-y-4">
             <div className="flex items-center justify-between border-b border-[#E5E7EB] pb-2">
-              <h3 className="font-bold text-sm text-[#222222]">Configure Opening Cash Balance</h3>
+              <h3 className="font-bold text-sm text-[#222222]">Configure Opening Balance</h3>
               <button
                 onClick={() => setIsOpeningBalanceModalOpen(false)}
                 className="text-gray-400 hover:text-[#222222]"
@@ -876,11 +1105,30 @@ export const BCEFinancePage: React.FC = () => {
               </button>
             </div>
             <p className="text-xs text-[#6B7280]">
-              Set the initial cash reserve or starting balance of Buttercup before transactions were tracked.
+              Select whether you are setting the Opening Bank Balance or Opening Cash Balance.
             </p>
             <div>
               <label className="block text-xs font-medium text-[#222222] mb-1">
-                Opening Balance Amount (₹)
+                Account Type (Bank / Cash) *
+              </label>
+              <select
+                value={openingAccountType}
+                onChange={(e) => {
+                  const nextAcc = e.target.value as FinanceAccountType;
+                  setOpeningAccountType(nextAcc);
+                  setOpeningBalanceInput(
+                    (nextAcc === 'BANK' ? openingBalances.bank : openingBalances.cash).toString()
+                  );
+                }}
+                className="w-full px-3 py-1.5 bg-white border border-[#E5E7EB] text-xs font-semibold rounded-sm focus:outline-none focus:border-[#C62828]"
+              >
+                <option value="BANK">Bank</option>
+                <option value="CASH">Cash</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#222222] mb-1">
+                Opening {openingAccountType === 'BANK' ? 'Bank' : 'Cash'} Balance (₹)
               </label>
               <input
                 type="number"
@@ -890,6 +1138,16 @@ export const BCEFinancePage: React.FC = () => {
                 placeholder="0"
                 className="w-full px-3 py-1.5 border border-[#E5E7EB] text-sm font-semibold rounded-sm focus:outline-none focus:border-[#C62828]"
               />
+            </div>
+            <div className="bg-[#F8F8F8] border border-[#E5E7EB] rounded-sm p-2.5 text-[11px] space-y-1">
+              <div className="flex justify-between text-[#4B5563]">
+                <span>Current Opening Bank:</span>
+                <strong className="text-indigo-800">{formatCurrencyINR(openingBalances.bank)}</strong>
+              </div>
+              <div className="flex justify-between text-[#4B5563]">
+                <span>Current Opening Cash:</span>
+                <strong className="text-amber-800">{formatCurrencyINR(openingBalances.cash)}</strong>
+              </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button

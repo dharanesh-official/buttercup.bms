@@ -53,7 +53,8 @@ export type NavTab =
   | 'venues'
   | 'finance'
   | 'feedback'
-  | 'users';
+  | 'users'
+  | 'invoices';
 
 interface DashboardScreenProps {
   onNavigate: (tab: NavTab) => void;

@@ -17,8 +17,13 @@ import {
   CalendarTask,
   EventRecord,
   getContactList,
-  formatCurrencyINR
+  formatCurrencyINR,
+  getHolidayForDate,
+  getMuhurthamForDate,
+  getHolidaysInMonth,
+  getMuhurthamsInMonth
 } from '@buttercup/shared';
+import { ThaliIcon } from '../components/ThaliIcon';
 import {
   createMobileCalendarTask,
   deleteMobileCalendarTask,
@@ -158,6 +163,10 @@ export const CalendarScreen: React.FC<CalendarScreenProps> = ({
   });
 
   const dayTasks = tasks.filter((t) => t.task_date === selectedDayStr);
+  const selectedHoliday = getHolidayForDate(selectedDayStr);
+  const selectedMuhurtham = getMuhurthamForDate(selectedDayStr);
+  const monthHolidays = getHolidaysInMonth(year, month);
+  const monthMuhurthams = getMuhurthamsInMonth(year, month);
 
   return (
     <View style={styles.container}>
@@ -196,6 +205,16 @@ export const CalendarScreen: React.FC<CalendarScreenProps> = ({
             <View style={[styles.legendDot, { backgroundColor: '#2563EB' }]} />
             <Text style={styles.legendText}>Tasks</Text>
           </View>
+          <View style={styles.legendItem}>
+            <View style={styles.holidayLegendBadge}>
+              <Text style={styles.holidayLegendBadgeText}>Holiday</Text>
+            </View>
+            <Text style={styles.legendText}>TN Govt Holiday</Text>
+          </View>
+          <View style={styles.legendItem}>
+            <ThaliIcon size={13} />
+            <Text style={styles.legendText}>Muhurtham</Text>
+          </View>
         </View>
 
         {/* Calendar Grid Box */}
@@ -226,26 +245,52 @@ export const CalendarScreen: React.FC<CalendarScreenProps> = ({
               });
 
               const hasTasks = tasks.some((t) => t.task_date === item.dateStr);
+              const holiday = getHolidayForDate(item.dateStr);
+              const muhurtham = getMuhurthamForDate(item.dateStr);
 
               return (
                 <TouchableOpacity
                   key={item.dateStr}
                   style={[
                     styles.dayCell,
+                    holiday && !isSelected && styles.dayCellHoliday,
+                    !holiday && muhurtham && !isSelected && styles.dayCellMuhurtham,
                     isSelected && styles.dayCellSelected,
                     isToday && !isSelected && styles.dayCellToday
                   ]}
                   onPress={() => openDateActionModal(item.dateStr, 'choose')}
                 >
-                  <Text
-                    style={[
-                      styles.dayText,
-                      isSelected && styles.dayTextSelected,
-                      isToday && !isSelected && styles.dayTextToday
-                    ]}
-                  >
-                    {item.day}
-                  </Text>
+                  <View style={styles.dayTopRow}>
+                    <Text
+                      style={[
+                        styles.dayText,
+                        isSelected && styles.dayTextSelected,
+                        isToday && !isSelected && styles.dayTextToday
+                      ]}
+                    >
+                      {item.day}
+                    </Text>
+                    {muhurtham && <ThaliIcon size={11} />}
+                  </View>
+
+                  {holiday ? (
+                    <View
+                      style={[
+                        styles.dayHolidayPill,
+                        isSelected && { backgroundColor: 'rgba(255,255,255,0.22)' }
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.dayHolidayText,
+                          isSelected && { color: '#FFFFFF' }
+                        ]}
+                      >
+                        Holiday
+                      </Text>
+                    </View>
+                  ) : null}
 
                   {/* Indicator Dots */}
                   <View style={styles.dotsRow}>
@@ -289,6 +334,34 @@ export const CalendarScreen: React.FC<CalendarScreenProps> = ({
             <Text style={styles.quickAddBtnText}>Add Event / Task</Text>
           </TouchableOpacity>
         </View>
+
+        {/* Selected Day Holiday & Muhurtham Banners */}
+        {selectedHoliday ? (
+          <View style={styles.selectedHolidayCard}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View style={styles.selectedHolidayBadge}>
+                <Text style={styles.selectedHolidayBadgeText}>HOLIDAY</Text>
+              </View>
+              <Text style={styles.selectedHolidayTitle}>{selectedHoliday.name}</Text>
+            </View>
+            <Text style={styles.selectedHolidaySub}>
+              Tamil Nadu Government Public Holiday
+              {selectedHoliday.note ? ` (${selectedHoliday.note})` : ''} • {selectedDayStr}
+            </Text>
+          </View>
+        ) : null}
+
+        {selectedMuhurtham ? (
+          <View style={styles.selectedMuhurthamCard}>
+            <ThaliIcon size={20} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.selectedMuhurthamTitle}>Subha Muhurtham Date</Text>
+              <Text style={styles.selectedMuhurthamSub}>
+                {selectedMuhurtham.tamilMonth} Month • {selectedMuhurtham.paksha} • {selectedDayStr}
+              </Text>
+            </View>
+          </View>
+        ) : null}
 
         {/* Scheduled Events Section */}
         <Text style={styles.sectionHeading}>EVENTS ({dayEvents.length})</Text>
@@ -385,6 +458,69 @@ export const CalendarScreen: React.FC<CalendarScreenProps> = ({
               <Text style={styles.taskDescText}>{t.description}</Text>
             </View>
           ))
+        )}
+
+        {/* Visible Month Holidays & Muhurthams Quick Reference */}
+        {(monthHolidays.length > 0 || monthMuhurthams.length > 0) && (
+          <View style={styles.monthMarkingsCard}>
+            <Text style={styles.monthMarkingsTitle}>
+              {MONTH_NAMES[month].toUpperCase()} {year} MARKINGS
+            </Text>
+
+            {monthHolidays.length > 0 && (
+              <View style={{ marginTop: 8, gap: 5 }}>
+                <Text style={styles.monthGroupHeadingPurple}>
+                  TN GOVT HOLIDAYS ({monthHolidays.length})
+                </Text>
+                {monthHolidays.map((h) => (
+                  <TouchableOpacity
+                    key={h.date}
+                    onPress={() => setSelectedDayStr(h.date)}
+                    style={[
+                      styles.monthHolidayChip,
+                      selectedDayStr === h.date && styles.monthHolidayChipActive
+                    ]}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                      <View style={styles.holidayLegendBadge}>
+                        <Text style={styles.holidayLegendBadgeText}>Holiday</Text>
+                      </View>
+                      <Text style={styles.monthHolidayName} numberOfLines={1}>
+                        {h.name}
+                      </Text>
+                    </View>
+                    <Text style={styles.monthHolidayDate}>{h.date.slice(5)}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
+
+            {monthMuhurthams.length > 0 && (
+              <View style={{ marginTop: 10 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 6 }}>
+                  <ThaliIcon size={12} />
+                  <Text style={styles.monthGroupHeadingAmber}>
+                    MUHURTHAM DATES ({monthMuhurthams.length})
+                  </Text>
+                </View>
+                <View style={styles.monthMuhurthamWrap}>
+                  {monthMuhurthams.map((m) => (
+                    <TouchableOpacity
+                      key={m.date}
+                      onPress={() => setSelectedDayStr(m.date)}
+                      style={[
+                        styles.monthMuhurthamChip,
+                        selectedDayStr === m.date && styles.monthMuhurthamChipActive
+                      ]}
+                    >
+                      <ThaliIcon size={11} />
+                      <Text style={styles.monthMuhurthamChipText}>{m.date.slice(5)}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+            )}
+          </View>
         )}
       </ScrollView>
 
@@ -549,9 +685,10 @@ const styles = StyleSheet.create({
   },
   legendRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'flex-end',
-    gap: 14,
+    gap: 10,
     marginBottom: 8
   },
   legendItem: {
@@ -597,15 +734,27 @@ const styles = StyleSheet.create({
   },
   emptyDayCell: {
     width: '14.28%',
-    height: 38
+    height: 54
   },
   dayCell: {
     width: '14.28%',
-    height: 38,
+    height: 54,
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 4,
+    paddingHorizontal: 2,
     borderRadius: 4,
     marginVertical: 1
+  },
+  dayCellHoliday: {
+    backgroundColor: '#F5F3FF',
+    borderWidth: 1,
+    borderColor: '#DDD6FE'
+  },
+  dayCellMuhurtham: {
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A'
   },
   dayCellSelected: {
     backgroundColor: colors.primary
@@ -613,6 +762,36 @@ const styles = StyleSheet.create({
   dayCellToday: {
     borderWidth: 1,
     borderColor: colors.primary
+  },
+  dayTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2
+  },
+  dayHolidayPill: {
+    backgroundColor: '#EDE9FE',
+    paddingHorizontal: 3,
+    paddingVertical: 1,
+    borderRadius: 2
+  },
+  dayHolidayText: {
+    fontSize: 7.5,
+    fontWeight: '800',
+    color: '#6D28D9'
+  },
+  holidayLegendBadge: {
+    backgroundColor: '#EDE9FE',
+    borderWidth: 1,
+    borderColor: '#C4B5FD',
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 3
+  },
+  holidayLegendBadgeText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#6D28D9'
   },
   dayText: {
     fontSize: 12,
@@ -919,5 +1098,132 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: '#FFFFFF'
+  },
+  selectedHolidayCard: {
+    backgroundColor: '#F5F3FF',
+    borderWidth: 1,
+    borderColor: '#C4B5FD',
+    borderRadius: 6,
+    padding: 10,
+    marginBottom: 8
+  },
+  selectedHolidayBadge: {
+    backgroundColor: '#6D28D9',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 3
+  },
+  selectedHolidayBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.4
+  },
+  selectedHolidayTitle: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#4C1D95'
+  },
+  selectedHolidaySub: {
+    fontSize: 10,
+    color: '#6D28D9',
+    marginTop: 4
+  },
+  selectedMuhurthamCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 6,
+    padding: 10,
+    marginBottom: 10
+  },
+  selectedMuhurthamTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#92400E'
+  },
+  selectedMuhurthamSub: {
+    fontSize: 10,
+    color: '#B45309',
+    marginTop: 2
+  },
+  monthMarkingsCard: {
+    marginTop: 14,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: 12
+  },
+  monthMarkingsTitle: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: colors.textSecondary,
+    letterSpacing: 0.5
+  },
+  monthGroupHeadingPurple: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#6D28D9'
+  },
+  monthHolidayChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 5,
+    backgroundColor: '#F5F3FF',
+    borderWidth: 1,
+    borderColor: '#DDD6FE'
+  },
+  monthHolidayChipActive: {
+    borderColor: '#6D28D9'
+  },
+  monthHolidayName: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#4C1D95'
+  },
+  monthHolidayDate: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#6D28D9'
+  },
+  monthGroupHeadingAmber: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#B45309'
+  },
+  monthMuhurthamWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6
+  },
+  monthMuhurthamChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: 4,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A'
+  },
+  monthMuhurthamChipActive: {
+    backgroundColor: '#FDE68A',
+    borderColor: '#D97706'
+  },
+  monthMuhurthamChipText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#92400E'
   }
 });

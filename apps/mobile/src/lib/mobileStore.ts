@@ -159,6 +159,8 @@ let bceTransactions: FinanceTransaction[] = [
   }
 ];
 
+let openingBankBalance: number = 0;
+let openingCashBalance: number = 25000;
 let openingBalance: number = 25000;
 
 let profiles: Profile[] = [
@@ -275,6 +277,8 @@ export const mobileStore = {
         budget: Number(ev.budget) || 0,
         description: ev.description || null,
         self_feedback: ev.self_feedback || null,
+        todo_lists: ev.todo_lists || [],
+        payment_status: ev.payment_status || 'Pending',
         status: ev.status || 'Not Completed',
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
@@ -346,6 +350,7 @@ export const mobileStore = {
       bceTransactions.unshift({
         id: 'ft_' + Date.now(),
         type: tx.type || 'CASH_IN',
+        account_type: tx.account_type || 'CASH',
         title: tx.title!,
         amount: Number(tx.amount) || 0,
         transaction_date: tx.transaction_date || new Date().toISOString().split('T')[0],
@@ -359,10 +364,21 @@ export const mobileStore = {
     bceTransactions = bceTransactions.filter(t => t.id !== id);
   },
 
-  getOpeningBalance: () => openingBalance,
+  getOpeningBalance: () => openingBankBalance + openingCashBalance,
   saveOpeningBalance: (bal: number) => {
-    openingBalance = Number(bal) || 0;
+    openingCashBalance = Number(bal) || 0;
+    openingBalance = openingBankBalance + openingCashBalance;
     return openingBalance;
+  },
+  getOpeningBalances: () => ({
+    bank: openingBankBalance,
+    cash: openingCashBalance
+  }),
+  saveOpeningBalances: (balances: { bank: number; cash: number }) => {
+    openingBankBalance = Number(balances.bank) || 0;
+    openingCashBalance = Number(balances.cash) || 0;
+    openingBalance = openingBankBalance + openingCashBalance;
+    return { bank: openingBankBalance, cash: openingCashBalance };
   },
 
   getFeedback: () => [...feedback],

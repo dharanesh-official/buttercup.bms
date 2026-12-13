@@ -4,10 +4,18 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { supabase, logUserActivity, isLiveSupabase, localStore } from '../lib/supabase';
 import {
   EventRecord,
+  EventPaymentStatus,
   EventService,
   EventExpense,
   EventFeedbackEntry,
   EventFeedbackEntrySchema,
+  EventTodoList,
+  EventTodoItem,
+  EventTodoStatus,
+  EventTodoListSchema,
+  EventTodoItemSchema,
+  PAYMENT_CHECK_MESSAGES,
+  parseEventTodoLists,
   EventServiceSchema,
   EventExpenseSchema,
   EVENT_FEEDBACK_FALLBACK_PREFIX,
@@ -39,11 +47,49 @@ import {
   AlertCircle,
   X,
   CheckCircle2,
+  CheckSquare,
+  Square,
+  ListTodo,
   MessageSquare,
   Save
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import {
+  getFallbackPaymentStatus,
+  resolveEventPaymentStatus,
+  saveFallbackPaymentStatus
+} from '../lib/eventPaymentStatus';
+import {
+  PaymentVerificationModal,
+  PaymentVerificationModalState
+} from '../components/PaymentVerificationModal';
+
+const TODO_FALLBACK_STORAGE_KEY = 'buttercup_event_todos_fallback';
+
+function readFallbackTodosMap(): Record<string, EventTodoList[]> {
+  try {
+    const raw = localStorage.getItem(TODO_FALLBACK_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function getFallbackEventTodos(eventId: string): EventTodoList[] {
+  const map = readFallbackTodosMap();
+  return Array.isArray(map[eventId]) ? map[eventId] : [];
+}
+
+function saveFallbackEventTodos(eventId: string, lists: EventTodoList[]): void {
+  try {
+    const map = readFallbackTodosMap();
+    map[eventId] = lists;
+    localStorage.setItem(TODO_FALLBACK_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 type TabType = 'overview' | 'services' | 'expenses' | 'feedback' | 'reports';
 
@@ -60,6 +106,13 @@ export const EventDetailsPage: React.FC = () => {
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [feedbackSavedMsg, setFeedbackSavedMsg] = useState<string | null>(null);
 
+  // Event To-Do Lists state
+  const [newTodoListTitle, setNewTodoListTitle] = useState('');
+  const [taskInputByListId, setTaskInputByListId] = useState<Record<string, string>>({});
+  const [todoError, setTodoError] = useState<string | null>(null);
+  const [todoSavedMsg, setTodoSavedMsg] = useState<string | null>(null);
+  const [verificationState, setVerificationState] = useState<PaymentVerificationModalState | null>(null);
+
   // Fetch Event Details
   const { data: event, isLoading: eventLoading } = useQuery({
     queryKey: ['event-details', id],
@@ -71,10 +124,299 @@ export const EventDetailsPage: React.FC = () => {
         .eq('id', id!)
         .single();
       if (error) throw error;
-      return data as EventRecord;
+      const ev = data as EventRecord;
+      const fallbackPs = getFallbackPaymentStatus(id!);
+      return {
+        ...ev,
+        todo_lists: ev.todo_lists === undefined ? getFallbackEventTodos(id!) : ev.todo_lists,
+        payment_status:
+          ev.payment_status === 'Completed' || ev.payment_status === 'Pending'
+            ? ev.payment_status
+            : fallbackPs ?? 'Pending'
+      } as EventRecord;
     },
     enabled: !!id
   });
+
+  const effectivePaymentStatus = resolveEventPaymentStatus(event);
+
+  const updatePaymentStatusMutation = useMutation({
+    mutationFn: async (nextPaymentStatus: EventPaymentStatus) => {
+      if (!event) return;
+      saveFallbackPaymentStatus(event.id, nextPaymentStatus);
+      const nextEventStatus =
+        nextPaymentStatus === 'Pending' && event.status === 'Completed'
+          ? 'Not Completed'
+          : event.status;
+
+      if (!isLiveSupabase) {
+        localStore.saveEvent({
+          id: event.id,
+          payment_status: nextPaymentStatus,
+          status: nextEventStatus
+        });
+        return;
+      }
+
+      const { error } = await supabase
+        .from('events')
+        .update({ payment_status: nextPaymentStatus, status: nextEventStatus } as any)
+        .eq('id', event.id);
+
+      if (error) {
+        if (isMissingColumnError(error)) {
+          if (nextEventStatus !== event.status) {
+            const retry = await supabase.from('events').update({ status: nextEventStatus }).eq('id', event.id);
+            if (retry.error) throw retry.error;
+          }
+        } else {
+          throw error;
+        }
+      }
+      await logUserActivity('UPDATE', 'EVENT_PAYMENT_STATUS', event.id, { payment_status: nextPaymentStatus });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['event-details', id] });
+      queryClient.invalidateQueries({ queryKey: ['events-list'] });
+      queryClient.invalidateQueries({ queryKey: ['events-calendar'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-events'] });
+    }
+  });
+
+  const reopenEventMutation = useMutation({
+    mutationFn: async () => {
+      if (!event) return;
+      if (!isLiveSupabase) {
+        localStore.saveEvent({ id: event.id, status: 'Not Completed' });
+        return;
+      }
+      const { error } = await supabase.from('events').update({ status: 'Not Completed' }).eq('id', event.id);
+      if (error) throw error;
+      await logUserActivity('UPDATE', 'EVENT_REOPEN', event.id);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['event-details', id] });
+      queryClient.invalidateQueries({ queryKey: ['events-list'] });
+      queryClient.invalidateQueries({ queryKey: ['events-calendar'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-events'] });
+    }
+  });
+
+  const handleMarkAsComplete = async () => {
+    if (!event) return;
+    setVerificationState({
+      phase: 'checking',
+      eventName: event.name,
+      message: PAYMENT_CHECK_MESSAGES.checking
+    });
+
+    try {
+      const checkPaymentPromise = (async (): Promise<EventPaymentStatus> => {
+        if (!isLiveSupabase) {
+          return resolveEventPaymentStatus(localStore.getEventById(event.id) || event);
+        }
+        const { data, error } = await supabase
+          .from('events')
+          .select('*')
+          .eq('id', event.id)
+          .maybeSingle();
+        if (error || !data) {
+          return resolveEventPaymentStatus(event);
+        }
+        return resolveEventPaymentStatus(data as EventRecord);
+      })();
+
+      const [resolvedPayment] = await Promise.all([
+        checkPaymentPromise,
+        new Promise((resolve) => setTimeout(resolve, 650))
+      ]);
+
+      if (resolvedPayment !== 'Completed') {
+        setVerificationState({
+          phase: 'error',
+          eventName: event.name,
+          message: PAYMENT_CHECK_MESSAGES.pendingError
+        });
+        return;
+      }
+
+      if (!isLiveSupabase) {
+        localStore.saveEvent({ id: event.id, status: 'Completed', payment_status: 'Completed' });
+      } else {
+        const { error } = await supabase
+          .from('events')
+          .update({ status: 'Completed' })
+          .eq('id', event.id);
+        if (error) throw error;
+        await logUserActivity('UPDATE', 'EVENT_COMPLETE', event.id, { name: event.name });
+      }
+
+      queryClient.invalidateQueries({ queryKey: ['event-details', id] });
+      queryClient.invalidateQueries({ queryKey: ['events-list'] });
+      queryClient.invalidateQueries({ queryKey: ['events-calendar'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-events'] });
+
+      setVerificationState({
+        phase: 'success',
+        eventName: event.name,
+        message: PAYMENT_CHECK_MESSAGES.success
+      });
+    } catch (err: any) {
+      setVerificationState({
+        phase: 'error',
+        eventName: event.name,
+        message: err?.message || 'Failed to verify payment status.'
+      });
+    }
+  };
+
+  const todoLists: EventTodoList[] = event
+    ? event.todo_lists !== undefined
+      ? parseEventTodoLists(event)
+      : getFallbackEventTodos(id || '')
+    : [];
+
+  const persistTodoListsMutation = useMutation({
+    mutationFn: async ({ nextLists, successLabel }: { nextLists: EventTodoList[]; successLabel: string }) => {
+      if (!isLiveSupabase) {
+        localStore.saveEvent({ id: id!, todo_lists: nextLists });
+        return successLabel;
+      }
+
+      const { data, error } = await supabase
+        .from('events')
+        .update({ todo_lists: nextLists } as any)
+        .eq('id', id!)
+        .select('id')
+        .maybeSingle();
+
+      if (error) {
+        if (isMissingColumnError(error)) {
+          saveFallbackEventTodos(id!, nextLists);
+          localStore.saveEvent({ id: id!, todo_lists: nextLists });
+        } else {
+          throw error;
+        }
+      } else {
+        saveFallbackEventTodos(id!, nextLists);
+        if (!data) {
+          throw new Error('Could not update event record. Please refresh and verify permissions.');
+        }
+      }
+
+      await logUserActivity('UPDATE', 'EVENT_TODOS', id!);
+      return successLabel;
+    },
+    onSuccess: (successLabel) => {
+      queryClient.invalidateQueries({ queryKey: ['event-details', id] });
+      queryClient.invalidateQueries({ queryKey: ['events-list'] });
+      setTodoError(null);
+      setTodoSavedMsg(successLabel);
+      setTimeout(() => setTodoSavedMsg(null), 2200);
+    },
+    onError: (err: any) => {
+      setTodoError(err?.errors?.[0]?.message || err?.message || 'Failed to update to-do list');
+    }
+  });
+
+  const handleCreateTodoList = (e: React.FormEvent) => {
+    e.preventDefault();
+    setTodoError(null);
+    const trimmedTitle = newTodoListTitle.trim();
+    const parsed = EventTodoListSchema.safeParse({ title: trimmedTitle });
+    if (!parsed.success) {
+      setTodoError(parsed.error.errors[0]?.message || 'Enter a To-Do list title');
+      return;
+    }
+    const now = new Date().toISOString();
+    const newList: EventTodoList = {
+      id: 'tdl_' + Date.now(),
+      title: parsed.data.title,
+      items: [],
+      created_at: now,
+      updated_at: now
+    };
+    setNewTodoListTitle('');
+    persistTodoListsMutation.mutate({
+      nextLists: [...todoLists, newList],
+      successLabel: 'To-Do list created'
+    });
+  };
+
+  const handleDeleteTodoList = (listId: string) => {
+    setTodoError(null);
+    const nextLists = todoLists.filter((l) => l.id !== listId);
+    persistTodoListsMutation.mutate({
+      nextLists,
+      successLabel: 'To-Do list deleted'
+    });
+  };
+
+  const handleAddTodoTask = (e: React.FormEvent, listId: string) => {
+    e.preventDefault();
+    setTodoError(null);
+    const rawDesc = (taskInputByListId[listId] || '').trim();
+    const parsed = EventTodoItemSchema.safeParse({ description: rawDesc, status: 'Pending' });
+    if (!parsed.success) {
+      setTodoError(parsed.error.errors[0]?.message || 'Enter a task description');
+      return;
+    }
+    const now = new Date().toISOString();
+    const newItem: EventTodoItem = {
+      id: 'tdi_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      description: parsed.data.description,
+      status: 'Pending',
+      created_at: now,
+      updated_at: now
+    };
+    const nextLists = todoLists.map((list) =>
+      list.id === listId
+        ? { ...list, items: [...list.items, newItem], updated_at: now }
+        : list
+    );
+    setTaskInputByListId((prev) => ({ ...prev, [listId]: '' }));
+    persistTodoListsMutation.mutate({
+      nextLists,
+      successLabel: 'Task added (Pending)'
+    });
+  };
+
+  const handleToggleTodoItem = (listId: string, itemId: string) => {
+    setTodoError(null);
+    const now = new Date().toISOString();
+    let newStatusLabel: EventTodoStatus = 'Completed';
+    const nextLists: EventTodoList[] = todoLists.map((list) => {
+      if (list.id !== listId) return list;
+      return {
+        ...list,
+        updated_at: now,
+        items: list.items.map((item) => {
+          if (item.id !== itemId) return item;
+          const nextStatus: EventTodoStatus = item.status === 'Completed' ? 'Pending' : 'Completed';
+          newStatusLabel = nextStatus;
+          return { ...item, status: nextStatus, updated_at: now };
+        })
+      };
+    });
+    persistTodoListsMutation.mutate({
+      nextLists,
+      successLabel: `Marked as ${newStatusLabel}`
+    });
+  };
+
+  const handleDeleteTodoItem = (listId: string, itemId: string) => {
+    setTodoError(null);
+    const now = new Date().toISOString();
+    const nextLists = todoLists.map((list) =>
+      list.id === listId
+        ? { ...list, updated_at: now, items: list.items.filter((it) => it.id !== itemId) }
+        : list
+    );
+    persistTodoListsMutation.mutate({
+      nextLists,
+      successLabel: 'Task removed'
+    });
+  };
 
   const feedbackEntries: EventFeedbackEntry[] = parseEventFeedbackList(event);
 
@@ -703,10 +1045,25 @@ export const EventDetailsPage: React.FC = () => {
             <ArrowLeft className="w-4 h-4" />
           </Link>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-bold text-[#222222]">{event.name}</h1>
-              <span className="px-2 py-0.5 rounded-xs bg-[#FEF2F2] text-[#C62828] font-semibold text-[11px]">
+              <span
+                className={`px-2 py-0.5 rounded-xs font-semibold text-[11px] ${
+                  event.status === 'Completed'
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-[#FEF2F2] text-[#C62828]'
+                }`}
+              >
                 {event.status}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-xs font-semibold text-[11px] border ${
+                  effectivePaymentStatus === 'Completed'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                Payment: {effectivePaymentStatus}
               </span>
             </div>
             <p className="text-xs text-[#6B7280] mt-0.5 flex items-center gap-3">
@@ -742,13 +1099,34 @@ export const EventDetailsPage: React.FC = () => {
           </div>
         </div>
 
-        <button
-          onClick={downloadPdfReport}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#C62828] hover:bg-[#B71C1C] text-white text-xs font-medium rounded-sm transition-colors"
-        >
-          <Download className="w-4 h-4" />
-          <span>Download PDF Report</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {event.status !== 'Completed' ? (
+            <button
+              type="button"
+              onClick={handleMarkAsComplete}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium rounded-sm transition-colors"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>Mark as Complete</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => reopenEventMutation.mutate()}
+              disabled={reopenEventMutation.isPending}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#E5E7EB] hover:bg-gray-50 text-[#222222] text-xs font-medium rounded-sm transition-colors"
+            >
+              <span>Mark Not Completed</span>
+            </button>
+          )}
+          <button
+            onClick={downloadPdfReport}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#C62828] hover:bg-[#B71C1C] text-white text-xs font-medium rounded-sm transition-colors"
+          >
+            <Download className="w-4 h-4" />
+            <span>Download PDF Report</span>
+          </button>
+        </div>
       </div>
 
       {/* Internal Module Tabs */}
@@ -846,7 +1224,219 @@ export const EventDetailsPage: React.FC = () => {
                 <span className="text-[#6B7280] block text-[10px] uppercase">Status</span>
                 <span className="font-semibold text-[#222222]">{event.status}</span>
               </div>
+              <div>
+                <span className="text-[#6B7280] block text-[10px] uppercase mb-1">Payment Status</span>
+                <select
+                  value={effectivePaymentStatus}
+                  onChange={(e) =>
+                    updatePaymentStatusMutation.mutate(e.target.value as EventPaymentStatus)
+                  }
+                  disabled={updatePaymentStatusMutation.isPending}
+                  aria-label="Event Payment Status"
+                  className={`px-2.5 py-1 rounded-xs font-semibold text-xs border cursor-pointer focus:outline-none ${
+                    effectivePaymentStatus === 'Completed'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  <option value="Pending">Pending</option>
+                  <option value="Completed">Completed</option>
+                </select>
+              </div>
             </div>
+          </div>
+
+          {/* TO-DO LISTS SECTION */}
+          <div className="bg-white border border-[#E5E7EB] rounded-sm p-4 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-[#E5E7EB] pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-[#222222] flex items-center gap-1.5">
+                  <ListTodo className="w-4 h-4 text-[#C62828]" />
+                  <span>Event To-Do Lists</span>
+                </h3>
+                <p className="text-[11px] text-[#6B7280]">
+                  Create multiple checklists for this event. Click any task to toggle between Pending and Completed.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {todoSavedMsg && (
+                  <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-xs">
+                    {todoSavedMsg}
+                  </span>
+                )}
+                <span className="text-[11px] font-semibold text-[#6B7280] bg-[#F9FAFB] border border-[#E5E7EB] px-2.5 py-1 rounded-xs">
+                  {todoLists.length} {todoLists.length === 1 ? 'List' : 'Lists'} ·{' '}
+                  {todoLists.reduce((acc, l) => acc + l.items.filter((i) => i.status === 'Completed').length, 0)}/
+                  {todoLists.reduce((acc, l) => acc + l.items.length, 0)} Done
+                </span>
+              </div>
+            </div>
+
+            {todoError && (
+              <div className="p-2.5 bg-[#FEF2F2] border border-[#FECACA] text-[#C62828] text-xs rounded-xs flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{todoError}</span>
+              </div>
+            )}
+
+            {/* Create New To-Do List Form */}
+            <form onSubmit={handleCreateTodoList} className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={newTodoListTitle}
+                onChange={(e) => setNewTodoListTitle(e.target.value)}
+                placeholder="New to-do list name (e.g. Stage & Sound Setup, Client Coordination)..."
+                className="flex-1 px-3 py-1.5 text-xs border border-[#E5E7EB] rounded-sm focus:outline-none focus:border-[#C62828]"
+              />
+              <button
+                type="submit"
+                disabled={persistTodoListsMutation.isPending}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 bg-[#C62828] hover:bg-[#B71C1C] disabled:opacity-60 text-white text-xs font-semibold rounded-sm transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Create To-Do List</span>
+              </button>
+            </form>
+
+            {todoLists.length === 0 ? (
+              <div className="py-6 text-center border border-dashed border-[#E5E7EB] rounded-sm bg-[#F9FAFB]">
+                <ListTodo className="w-7 h-7 mx-auto text-gray-300 mb-1.5" />
+                <p className="text-xs text-[#6B7280]">No to-do lists added yet. Create your first list above.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {todoLists.map((list) => {
+                  const completedCount = list.items.filter((i) => i.status === 'Completed').length;
+                  const totalCount = list.items.length;
+                  return (
+                    <div
+                      key={list.id}
+                      className="border border-[#E5E7EB] rounded-sm bg-[#F9FAFB] flex flex-col justify-between"
+                    >
+                      <div className="p-3 bg-white border-b border-[#E5E7EB] flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <h4 className="text-xs font-bold text-[#222222] truncate">{list.title}</h4>
+                          <span className="text-[10px] font-medium text-[#6B7280]">
+                            {completedCount} of {totalCount} completed
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-xs ${
+                              totalCount > 0 && completedCount === totalCount
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
+                            }`}
+                          >
+                            {totalCount > 0 && completedCount === totalCount ? 'All Completed' : `${completedCount}/${totalCount}`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTodoList(list.id)}
+                            className="p-1 text-gray-400 hover:text-[#C62828] rounded-xs transition-colors"
+                            title="Delete to-do list"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="p-3 space-y-2 flex-1">
+                        {list.items.length === 0 ? (
+                          <p className="text-[11px] text-[#6B7280] italic py-2 text-center">
+                            No tasks in this list yet. Add a task description below.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {list.items.map((item) => {
+                              const isDone = item.status === 'Completed';
+                              return (
+                                <div
+                                  key={item.id}
+                                  onClick={() => handleToggleTodoItem(list.id, item.id)}
+                                  role="button"
+                                  tabIndex={0}
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Enter' || ev.key === ' ') {
+                                      ev.preventDefault();
+                                      handleToggleTodoItem(list.id, item.id);
+                                    }
+                                  }}
+                                  className={`w-full text-left flex items-start justify-between gap-2.5 p-2 rounded-xs border cursor-pointer transition-colors ${
+                                    isDone
+                                      ? 'bg-emerald-50/70 border-emerald-200 hover:bg-emerald-50'
+                                      : 'bg-white border-[#E5E7EB] hover:border-[#C62828]/50'
+                                  }`}
+                                >
+                                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                                    {isDone ? (
+                                      <CheckSquare className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                                    ) : (
+                                      <Square className="w-4 h-4 text-[#9CA3AF] shrink-0 mt-0.5" />
+                                    )}
+                                    <span
+                                      className={`text-xs break-words leading-snug ${
+                                        isDone ? 'line-through text-[#6B7280]' : 'text-[#222222] font-medium'
+                                      }`}
+                                    >
+                                      {item.description}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span
+                                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded-xs ${
+                                        isDone
+                                          ? 'bg-emerald-100 text-emerald-800'
+                                          : 'bg-amber-100 text-amber-800'
+                                      }`}
+                                    >
+                                      {item.status}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        handleDeleteTodoItem(list.id, item.id);
+                                      }}
+                                      className="p-0.5 text-gray-400 hover:text-[#C62828]"
+                                      title="Remove task"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <form
+                        onSubmit={(e) => handleAddTodoTask(e, list.id)}
+                        className="p-2.5 bg-white border-t border-[#E5E7EB] flex gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          value={taskInputByListId[list.id] || ''}
+                          onChange={(e) =>
+                            setTaskInputByListId((prev) => ({ ...prev, [list.id]: e.target.value }))
+                          }
+                          placeholder="Add task description..."
+                          className="flex-1 px-2.5 py-1 text-xs border border-[#E5E7EB] rounded-xs focus:outline-none focus:border-[#C62828]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={persistTodoListsMutation.isPending}
+                          className="px-2.5 py-1 bg-[#222222] hover:bg-black text-white text-[11px] font-semibold rounded-xs transition-colors shrink-0"
+                        >
+                          + Add Task
+                        </button>
+                      </form>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1399,8 +1989,11 @@ export const EventDetailsPage: React.FC = () => {
                   <select
                     value={selectedServiceId}
                     onChange={(e) => handleServiceSelect(e.target.value)}
-                    className="w-full px-2.5 py-1.5 border border-[#E5E7EB] rounded-sm"
+                    className="w-full px-2.5 py-1.5 border border-[#E5E7EB] rounded-sm bg-white focus:outline-none focus:border-[#C62828]"
                   >
+                    <option value="" disabled>
+                      -- Select a Service --
+                    </option>
                     {services.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.service_name} (Est. {formatCurrencyINR(s.cost_price)})
@@ -1521,6 +2114,11 @@ export const EventDetailsPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <PaymentVerificationModal
+        state={verificationState}
+        onClose={() => setVerificationState(null)}
+      />
     </div>
   );
 };

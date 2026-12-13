@@ -161,25 +161,47 @@ export function formatCurrencyPDF(amount: number): string {
   return `${isNegative ? '-' : ''}Rs. ${formattedNum}`;
 }
 
+export interface BCEOpeningBalancesInput {
+  bank?: number;
+  cash?: number;
+}
+
 /**
- * Calculates consolidated Buttercup Current Cash in Hand & Financial Overview:
- * Formula: Opening Balance + General Business Cash In + Event Income - General Business Cash Out - Event Expenses
+ * Calculates consolidated Buttercup Current Cash in Hand & separate Bank / Cash Balances:
+ * - Bank Balance: Opening Bank Balance + Bank Cash In - Bank Cash Out
+ * - Cash Balance: Opening Cash Balance + Cash Cash In - Cash Cash Out
+ * - Consolidated Cash in Hand: Opening Total + General Business Cash In + Event Income - General Business Cash Out - Event Expenses
  */
 export function calculateBCECashInHand(
-  openingBalance: number = 0,
-  businessTransactions: Array<Pick<FinanceTransaction, 'type' | 'amount'>>,
+  openingBalance: number | BCEOpeningBalancesInput = 0,
+  businessTransactions: Array<Pick<FinanceTransaction, 'type' | 'amount' | 'account_type'>>,
   events: Array<Pick<EventRecord, 'budget'>>,
   eventExpenses: Array<Pick<EventExpense, 'expense_amount'>>
 ): BCEFinanceSummary {
   let totalBusinessCashIn = 0;
   let totalBusinessCashOut = 0;
+  let bankCashIn = 0;
+  let bankCashOut = 0;
+  let cashCashIn = 0;
+  let cashCashOut = 0;
 
   for (const t of businessTransactions) {
     const amt = roundToTwoDecimals(Math.max(0, Number(t.amount) || 0));
+    const isBank = String(t.account_type || '').trim().toUpperCase() === 'BANK';
     if (t.type === 'CASH_IN') {
       totalBusinessCashIn += amt;
+      if (isBank) {
+        bankCashIn += amt;
+      } else {
+        cashCashIn += amt;
+      }
     } else if (t.type === 'CASH_OUT') {
       totalBusinessCashOut += amt;
+      if (isBank) {
+        bankCashOut += amt;
+      } else {
+        cashCashOut += amt;
+      }
     }
   }
 
@@ -195,10 +217,25 @@ export function calculateBCECashInHand(
 
   totalBusinessCashIn = roundToTwoDecimals(totalBusinessCashIn);
   totalBusinessCashOut = roundToTwoDecimals(totalBusinessCashOut);
+  bankCashIn = roundToTwoDecimals(bankCashIn);
+  bankCashOut = roundToTwoDecimals(bankCashOut);
+  cashCashIn = roundToTwoDecimals(cashCashIn);
+  cashCashOut = roundToTwoDecimals(cashCashOut);
   totalEventIncome = roundToTwoDecimals(totalEventIncome);
   totalEventExpenses = roundToTwoDecimals(totalEventExpenses);
 
-  const safeOpeningBalance = roundToTwoDecimals(Number(openingBalance) || 0);
+  const openingBankBalance =
+    typeof openingBalance === 'object' && openingBalance !== null
+      ? roundToTwoDecimals(Number(openingBalance.bank) || 0)
+      : 0;
+  const openingCashBalance =
+    typeof openingBalance === 'object' && openingBalance !== null
+      ? roundToTwoDecimals(Number(openingBalance.cash) || 0)
+      : roundToTwoDecimals(Number(openingBalance) || 0);
+  const safeOpeningBalance = roundToTwoDecimals(openingBankBalance + openingCashBalance);
+
+  const bankBalance = roundToTwoDecimals(openingBankBalance + bankCashIn - bankCashOut);
+  const cashBalance = roundToTwoDecimals(openingCashBalance + cashCashIn - cashCashOut);
 
   // Buttercup Current Cash in Hand formula:
   // Opening Balance + General Business Cash In + Event Income - General Business Cash Out - Event Expenses
@@ -212,6 +249,14 @@ export function calculateBCECashInHand(
     totalBusinessCashOut,
     totalEventIncome,
     totalEventExpenses,
-    currentCashInHand
+    currentCashInHand,
+    openingBankBalance,
+    openingCashBalance,
+    bankCashIn,
+    bankCashOut,
+    cashCashIn,
+    cashCashOut,
+    bankBalance,
+    cashBalance
   };
 }

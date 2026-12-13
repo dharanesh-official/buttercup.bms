@@ -3,10 +3,12 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { supabase, logUserActivity, isLiveSupabase, localStore } from '../lib/supabase';
 import {
   EventRecord,
+  EventPaymentStatus,
   EventSchema,
   EventType,
   Venue,
   ContactEntry,
+  PAYMENT_CHECK_MESSAGES,
   getContactList,
   isMissingColumnError,
   normalizeCity,
@@ -16,7 +18,16 @@ import {
 import { formatFriendlyError } from '../lib/security';
 import { saveCityName, useSavedCities } from '../lib/cities';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
-import { Search, Plus, Trash2, Edit2, AlertCircle, ArrowUpRight, X, Briefcase, Ticket } from 'lucide-react';
+import {
+  getFallbackPaymentStatus,
+  resolveEventPaymentStatus,
+  saveFallbackPaymentStatus
+} from '../lib/eventPaymentStatus';
+import {
+  PaymentVerificationModal,
+  PaymentVerificationModalState
+} from '../components/PaymentVerificationModal';
+import { Search, Plus, Trash2, Edit2, AlertCircle, ArrowUpRight, X, Briefcase, Ticket, CheckCircle2 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 
 export const EventsPage: React.FC = () => {
@@ -42,8 +53,10 @@ export const EventsPage: React.FC = () => {
   const [area, setArea] = useState('');
   const [city, setCity] = useState('');
   const [budget, setBudget] = useState('');
+  const [paymentStatus, setPaymentStatus] = useState<EventPaymentStatus>('Pending');
   const [isCompleted, setIsCompleted] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [verificationState, setVerificationState] = useState<PaymentVerificationModalState | null>(null);
 
   // Fetch Events
   const { data: events = [], isLoading } = useQuery({
@@ -55,7 +68,13 @@ export const EventsPage: React.FC = () => {
         .select('*')
         .order('event_date', { ascending: true });
       if (error) throw error;
-      return (data || []) as EventRecord[];
+      return ((data || []) as EventRecord[]).map((ev) => ({
+        ...ev,
+        payment_status:
+          ev.payment_status === 'Completed' || ev.payment_status === 'Pending'
+            ? ev.payment_status
+            : getFallbackPaymentStatus(ev.id) ?? 'Pending'
+      }));
     }
   });
 
@@ -101,6 +120,7 @@ export const EventsPage: React.FC = () => {
     setArea('');
     setCity('');
     setBudget('');
+    setPaymentStatus('Pending');
     setIsCompleted(false);
     setFormError(null);
     setIsModalOpen(true);
@@ -133,6 +153,7 @@ export const EventsPage: React.FC = () => {
     setArea(event.area || '');
     setCity(normalizeCity(event.city || (evType !== 'TICKETED' ? (event.location || '') : '')));
     setBudget(event.budget ? event.budget.toString() : '');
+    setPaymentStatus(resolveEventPaymentStatus(event));
     setIsCompleted(event.status === 'Completed');
     setFormError(null);
     setIsModalOpen(true);
@@ -170,6 +191,7 @@ export const EventsPage: React.FC = () => {
         city: city.trim(),
         location: eventType === 'TICKETED' ? venueNameInput.trim() : '',
         budget: budget.trim() === '' ? 0 : Number(budget),
+        payment_status: paymentStatus,
         status: isCompleted ? 'Completed' : 'Not Completed'
       });
 
@@ -185,6 +207,7 @@ export const EventsPage: React.FC = () => {
       await saveCityName(validated.city);
 
       if (editingEvent) {
+        saveFallbackPaymentStatus(editingEvent.id, validated.payment_status);
         const { error } = await supabase
           .from('events')
           .update(validated)
@@ -194,7 +217,7 @@ export const EventsPage: React.FC = () => {
             if (validated.customer_contacts.length > 1) {
               throw new Error('Please run supabase/upgrade_v3_area_city_contacts.sql in Supabase SQL Editor to store multiple customer phone numbers.');
             }
-            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, ...legacyPayload } = validated;
+            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, payment_status: _ps, ...legacyPayload } = validated;
             const retry = await supabase.from('events').update(legacyPayload).eq('id', editingEvent.id);
             if (retry.error) throw retry.error;
           } else {
@@ -213,14 +236,16 @@ export const EventsPage: React.FC = () => {
             if (validated.customer_contacts.length > 1) {
               throw new Error('Please run supabase/upgrade_v3_area_city_contacts.sql in Supabase SQL Editor to store multiple customer phone numbers.');
             }
-            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, ...legacyPayload } = validated;
+            const { event_type: _et, self_feedback: _sf, area: _ar, city: _ct, customer_contacts: _cc, payment_status: _ps, ...legacyPayload } = validated;
             const retry = await supabase.from('events').insert([legacyPayload]).select('id').single();
             if (retry.error) throw retry.error;
+            saveFallbackPaymentStatus(retry.data.id, validated.payment_status);
             await logUserActivity('CREATE', 'EVENTS', retry.data.id, { name: validated.name });
             return;
           }
           throw error;
         }
+        saveFallbackPaymentStatus(data.id, validated.payment_status);
         await logUserActivity('CREATE', 'EVENTS', data.id, { name: validated.name });
       }
     },
@@ -253,6 +278,116 @@ export const EventsPage: React.FC = () => {
       setDeleteConfirmId(null);
     }
   });
+
+  const updatePaymentStatusMutation = useMutation({
+    mutationFn: async ({ ev, nextPaymentStatus }: { ev: EventRecord; nextPaymentStatus: EventPaymentStatus }) => {
+      saveFallbackPaymentStatus(ev.id, nextPaymentStatus);
+      const nextEventStatus =
+        nextPaymentStatus === 'Pending' && ev.status === 'Completed'
+          ? 'Not Completed'
+          : ev.status;
+
+      if (!isLiveSupabase) {
+        localStore.saveEvent({
+          id: ev.id,
+          payment_status: nextPaymentStatus,
+          status: nextEventStatus
+        });
+        return;
+      }
+
+      const { error } = await supabase
+        .from('events')
+        .update({ payment_status: nextPaymentStatus, status: nextEventStatus } as any)
+        .eq('id', ev.id);
+
+      if (error) {
+        if (isMissingColumnError(error)) {
+          if (nextEventStatus !== ev.status) {
+            const retry = await supabase.from('events').update({ status: nextEventStatus }).eq('id', ev.id);
+            if (retry.error) throw retry.error;
+          }
+        } else {
+          throw error;
+        }
+      }
+      await logUserActivity('UPDATE', 'EVENT_PAYMENT_STATUS', ev.id, { payment_status: nextPaymentStatus });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['events-list'] });
+      queryClient.invalidateQueries({ queryKey: ['event-details'] });
+      queryClient.invalidateQueries({ queryKey: ['events-calendar'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-events'] });
+    }
+  });
+
+  const handleMarkAsComplete = async (ev: EventRecord, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setVerificationState({
+      phase: 'checking',
+      eventName: ev.name,
+      message: PAYMENT_CHECK_MESSAGES.checking
+    });
+
+    try {
+      const checkPaymentPromise = (async (): Promise<EventPaymentStatus> => {
+        if (!isLiveSupabase) {
+          return resolveEventPaymentStatus(localStore.getEventById(ev.id) || ev);
+        }
+        const { data, error } = await supabase
+          .from('events')
+          .select('*')
+          .eq('id', ev.id)
+          .maybeSingle();
+        if (error || !data) {
+          return resolveEventPaymentStatus(ev);
+        }
+        return resolveEventPaymentStatus(data as EventRecord);
+      })();
+
+      const [resolvedPayment] = await Promise.all([
+        checkPaymentPromise,
+        new Promise((resolve) => setTimeout(resolve, 650))
+      ]);
+
+      if (resolvedPayment !== 'Completed') {
+        setVerificationState({
+          phase: 'error',
+          eventName: ev.name,
+          message: PAYMENT_CHECK_MESSAGES.pendingError
+        });
+        return;
+      }
+
+      if (!isLiveSupabase) {
+        localStore.saveEvent({ id: ev.id, status: 'Completed', payment_status: 'Completed' });
+      } else {
+        const { error } = await supabase
+          .from('events')
+          .update({ status: 'Completed' })
+          .eq('id', ev.id);
+        if (error) throw error;
+        await logUserActivity('UPDATE', 'EVENT_COMPLETE', ev.id, { name: ev.name });
+      }
+
+      queryClient.invalidateQueries({ queryKey: ['events-list'] });
+      queryClient.invalidateQueries({ queryKey: ['event-details'] });
+      queryClient.invalidateQueries({ queryKey: ['events-calendar'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-events'] });
+
+      setVerificationState({
+        phase: 'success',
+        eventName: ev.name,
+        message: PAYMENT_CHECK_MESSAGES.success
+      });
+    } catch (err: any) {
+      setVerificationState({
+        phase: 'error',
+        eventName: ev.name,
+        message: err?.message || 'Failed to verify payment status.'
+      });
+    }
+  };
 
   const filteredEvents = events.filter((ev) => {
     const q = searchTerm.toLowerCase();
@@ -321,6 +456,7 @@ export const EventsPage: React.FC = () => {
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Date</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Customer</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Area / City</th>
+              <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Payment Status</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider">Status</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider text-right">Budget</th>
               <th className="py-2.5 px-3 font-semibold uppercase tracking-wider text-right">Actions</th>
@@ -329,7 +465,7 @@ export const EventsPage: React.FC = () => {
           <tbody className="divide-y divide-[#E5E7EB]">
             {filteredEvents.length === 0 ? (
               <tr>
-                <td colSpan={8} className="py-8 text-center text-[#6B7280]">
+                <td colSpan={9} className="py-8 text-center text-[#6B7280]">
                   {isLoading ? 'Loading events...' : 'No events found'}
                 </td>
               </tr>
@@ -391,6 +527,27 @@ export const EventsPage: React.FC = () => {
                     </td>
                     <td className="py-2 px-3 text-[#4B5563]">{areaCityDisplay || '—'}</td>
                     <td className="py-2 px-3">
+                      <select
+                        value={resolveEventPaymentStatus(ev)}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          updatePaymentStatusMutation.mutate({
+                            ev,
+                            nextPaymentStatus: e.target.value as EventPaymentStatus
+                          })
+                        }
+                        aria-label={`Payment status for ${ev.name}`}
+                        className={`px-2 py-0.5 rounded-xs font-semibold text-[11px] border cursor-pointer focus:outline-none ${
+                          resolveEventPaymentStatus(ev) === 'Completed'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}
+                      >
+                        <option value="Pending">Pending</option>
+                        <option value="Completed">Completed</option>
+                      </select>
+                    </td>
+                    <td className="py-2 px-3">
                       <span
                         className={`px-2 py-0.5 rounded-xs font-semibold text-[11px] ${
                           ev.status === 'Completed'
@@ -406,6 +563,17 @@ export const EventsPage: React.FC = () => {
                     </td>
                     <td className="py-2 px-3 text-right">
                       <div className="flex items-center justify-end gap-1">
+                        {ev.status !== 'Completed' && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleMarkAsComplete(ev, e)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-xs transition-colors mr-1"
+                            title="Mark as Complete"
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>Mark as Complete</span>
+                          </button>
+                        )}
                         <button
                           onClick={(e) => openEditModal(ev, e)}
                           className="p-1 text-[#6B7280] hover:text-[#222222] rounded-xs"
@@ -798,6 +966,31 @@ export const EventsPage: React.FC = () => {
                 </>
               )}
 
+              {/* Payment Status Selector */}
+              <div className="bg-[#F8F8F8] border border-[#E5E7EB] p-3 rounded-sm space-y-1.5">
+                <label className="block text-xs font-bold text-[#222222]">
+                  Payment Status *
+                </label>
+                <select
+                  value={paymentStatus}
+                  onChange={(e) => {
+                    const nextPs = e.target.value as EventPaymentStatus;
+                    setPaymentStatus(nextPs);
+                    setFormError(null);
+                    if (nextPs === 'Pending' && isCompleted) {
+                      setIsCompleted(false);
+                    }
+                  }}
+                  className="w-full px-3 py-1.5 bg-white border border-[#E5E7EB] text-xs font-semibold rounded-sm focus:outline-none focus:border-[#C62828]"
+                >
+                  <option value="Pending">Pending</option>
+                  <option value="Completed">Completed</option>
+                </select>
+                <p className="text-[11px] text-[#6B7280]">
+                  Events can only be marked as Completed when Payment Status is Completed.
+                </p>
+              </div>
+
               {/* Event Completion Toggle */}
               <div className="bg-[#F8F8F8] border border-[#E5E7EB] p-3 rounded-sm">
                 <div className="flex items-center justify-between">
@@ -813,7 +1006,14 @@ export const EventsPage: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setIsCompleted(!isCompleted)}
+                    onClick={() => {
+                      if (!isCompleted && paymentStatus !== 'Completed') {
+                        setFormError(PAYMENT_CHECK_MESSAGES.pendingError);
+                        return;
+                      }
+                      setFormError(null);
+                      setIsCompleted(!isCompleted);
+                    }}
                     className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
                       isCompleted ? 'bg-emerald-600' : 'bg-gray-300'
                     }`}
@@ -847,6 +1047,11 @@ export const EventsPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <PaymentVerificationModal
+        state={verificationState}
+        onClose={() => setVerificationState(null)}
+      />
     </div>
   );
 };

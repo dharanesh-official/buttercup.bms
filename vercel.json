@@ -2,9 +2,14 @@
   "version": 2,
   "buildCommand": "npm run build:web",
   "outputDirectory": "apps/web/dist",
+  "functions": {
+    "api/drive/*.ts": {
+      "maxDuration": 30
+    }
+  },
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]

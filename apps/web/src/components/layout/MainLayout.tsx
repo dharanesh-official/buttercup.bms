@@ -9,6 +9,7 @@ import {
   FolderKanban,
   MessageSquare,
   ShieldCheck,
+  Receipt,
   Landmark,
   LogOut,
   Menu,
@@ -40,6 +41,11 @@ export const MainLayout: React.FC = () => {
       name: isSuperAdmin ? 'User Management & Audit' : 'Staff Management',
       path: '/users',
       icon: ShieldCheck
+    });
+    navItems.push({
+      name: 'Invoice Management',
+      path: '/invoices',
+      icon: Receipt
     });
   }
 

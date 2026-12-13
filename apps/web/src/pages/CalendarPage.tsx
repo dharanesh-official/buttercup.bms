@@ -6,8 +6,13 @@ import {
   EventRecord,
   formatEventFeedbackText,
   getContactList,
-  formatCurrencyINR
+  formatCurrencyINR,
+  getHolidayForDate,
+  getMuhurthamForDate,
+  getHolidaysInMonth,
+  getMuhurthamsInMonth
 } from '@buttercup/shared';
+import { ThaliIcon } from '../components/ThaliIcon';
 import {
   Calendar as BigCalendar,
   dateFnsLocalizer,
@@ -192,6 +197,10 @@ export const CalendarPage: React.FC = () => {
 
   const calendarEntries: CalendarEntry[] = [...eventEntries, ...taskEntries];
   const dayTasks = tasks.filter((t) => t.task_date === selectedDayStr);
+  const selectedHoliday = getHolidayForDate(selectedDayStr);
+  const selectedMuhurtham = getMuhurthamForDate(selectedDayStr);
+  const monthHolidays = getHolidaysInMonth(currentDate.getFullYear(), currentDate.getMonth());
+  const monthMuhurthams = getMuhurthamsInMonth(currentDate.getFullYear(), currentDate.getMonth());
 
   return (
     <div className="space-y-4">
@@ -203,13 +212,23 @@ export const CalendarPage: React.FC = () => {
             Click any date cell to create an Event or Task • Synchronized with Event Management
           </p>
         </div>
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 text-[11px] text-[#6B7280]">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[#6B7280]">
             <span className="inline-flex items-center gap-1">
               <span className="w-2.5 h-2.5 rounded-xs bg-[#C62828] inline-block" /> Events
             </span>
             <span className="inline-flex items-center gap-1">
               <span className="w-2.5 h-2.5 rounded-xs bg-[#1D4ED8] inline-block" /> Tasks
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="px-1.5 py-0.5 rounded-[2px] bg-[#EDE9FE] text-[#6D28D9] border border-[#C4B5FD] text-[9px] font-bold leading-none">
+                Holiday
+              </span>
+              <span>TN Govt Holiday</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <ThaliIcon size={14} />
+              <span>Muhurtham</span>
             </span>
           </div>
           <Link
@@ -269,10 +288,83 @@ export const CalendarPage: React.FC = () => {
                   }
                 };
               }}
+              dayPropGetter={(date) => {
+                const dateStr = format(date, 'yyyy-MM-dd');
+                const holiday = getHolidayForDate(dateStr);
+                const muhurtham = getMuhurthamForDate(dateStr);
+                if (holiday) {
+                  return {
+                    style: {
+                      backgroundColor: '#F5F3FF'
+                    }
+                  };
+                }
+                if (muhurtham) {
+                  return {
+                    style: {
+                      backgroundColor: '#FFFBEB'
+                    }
+                  };
+                }
+                return {};
+              }}
               views={['month', 'week', 'day']}
               className="text-xs font-medium"
               popup
               components={{
+                month: {
+                  dateHeader: ({ date, label }) => {
+                    const dateStr = format(date, 'yyyy-MM-dd');
+                    const holiday = getHolidayForDate(dateStr);
+                    const muhurtham = getMuhurthamForDate(dateStr);
+                    return (
+                      <div className="flex items-center justify-between gap-1 px-1 pt-0.5 w-full">
+                        <div className="flex items-center gap-1 min-w-0">
+                          {holiday && (
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setSelectedDayStr(dateStr);
+                                setSelectedEvent(null);
+                                setSelectedTask(null);
+                              }}
+                              title={`TN Govt Holiday: ${holiday.name}${holiday.note ? ` (${holiday.note})` : ''}`}
+                              className="px-1 py-0.5 rounded-[2px] bg-[#EDE9FE] text-[#6D28D9] border border-[#C4B5FD] text-[9px] font-bold leading-none hover:bg-[#DDD6FE]"
+                            >
+                              Holiday
+                            </button>
+                          )}
+                          {muhurtham && (
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setSelectedDayStr(dateStr);
+                                setSelectedEvent(null);
+                                setSelectedTask(null);
+                              }}
+                              title={`Subha Muhurtham (${muhurtham.tamilMonth} • ${muhurtham.paksha})`}
+                              className="inline-flex items-center leading-none"
+                            >
+                              <ThaliIcon size={14} title={`Subha Muhurtham (${muhurtham.tamilMonth})`} />
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            openDateActionModal(dateStr);
+                          }}
+                          className="text-xs font-semibold hover:text-[#C62828] ml-auto"
+                        >
+                          {label}
+                        </button>
+                      </div>
+                    );
+                  }
+                },
                 event: ({ event }) => (
                   <div
                     className="truncate px-1.5 py-0.5 text-[11px] font-semibold leading-tight text-white select-none"
@@ -307,6 +399,38 @@ export const CalendarPage: React.FC = () => {
                   <span>Add ({selectedDayStr})</span>
                 </button>
               </div>
+
+              {(selectedHoliday || selectedMuhurtham) && (
+                <div className="space-y-2 mb-3">
+                  {selectedHoliday && (
+                    <div className="p-2.5 rounded-sm bg-[#F5F3FF] border border-[#C4B5FD]">
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.5 rounded-[2px] bg-[#6D28D9] text-white text-[9px] font-bold uppercase tracking-wide">
+                          Holiday
+                        </span>
+                        <span className="text-[11px] font-bold text-[#4C1D95] truncate">
+                          {selectedHoliday.name}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-[#6D28D9] mt-1">
+                        Tamil Nadu Government Public Holiday
+                        {selectedHoliday.note ? ` (${selectedHoliday.note})` : ''} · {selectedDayStr}
+                      </p>
+                    </div>
+                  )}
+                  {selectedMuhurtham && (
+                    <div className="p-2.5 rounded-sm bg-[#FFFBEB] border border-[#FDE68A] flex items-center gap-2">
+                      <ThaliIcon size={18} />
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-bold text-[#92400E]">Subha Muhurtham Date</div>
+                        <div className="text-[10px] text-[#B45309]">
+                          {selectedMuhurtham.tamilMonth} Month · {selectedMuhurtham.paksha} · {selectedDayStr}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {selectedEvent ? (
                 <div className="space-y-3 text-xs">
@@ -502,6 +626,71 @@ export const CalendarPage: React.FC = () => {
                 </div>
               )}
             </div>
+
+            {/* Month TN Govt Holidays & Muhurthams Summary */}
+            {(monthHolidays.length > 0 || monthMuhurthams.length > 0) && (
+              <div className="pt-3 border-t border-[#E5E7EB] space-y-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-[#222222] block">
+                  {format(currentDate, 'MMMM yyyy')} Markings
+                </span>
+                {monthHolidays.length > 0 && (
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase text-[#6D28D9] block">
+                      TN Govt Holidays ({monthHolidays.length})
+                    </span>
+                    <div className="space-y-1 max-h-28 overflow-y-auto">
+                      {monthHolidays.map((h) => (
+                        <button
+                          key={h.date}
+                          type="button"
+                          onClick={() => {
+                            setSelectedDayStr(h.date);
+                            setSelectedEvent(null);
+                            setSelectedTask(null);
+                          }}
+                          className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-xs bg-[#F5F3FF] hover:bg-[#EDE9FE] border border-[#DDD6FE] text-[11px]"
+                        >
+                          <span className="font-semibold text-[#4C1D95] truncate">{h.name}</span>
+                          <span className="text-[10px] font-bold text-[#6D28D9] shrink-0">
+                            {h.date.slice(5)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {monthMuhurthams.length > 0 && (
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase text-[#B45309] flex items-center gap-1">
+                      <ThaliIcon size={12} />
+                      <span>Muhurtham Dates ({monthMuhurthams.length})</span>
+                    </span>
+                    <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                      {monthMuhurthams.map((m) => (
+                        <button
+                          key={m.date}
+                          type="button"
+                          onClick={() => {
+                            setSelectedDayStr(m.date);
+                            setSelectedEvent(null);
+                            setSelectedTask(null);
+                          }}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs border text-[10px] font-semibold ${
+                            selectedDayStr === m.date
+                              ? 'bg-[#FDE68A] border-[#D97706] text-[#78350F]'
+                              : 'bg-[#FFFBEB] hover:bg-[#FEF3C7] border-[#FDE68A] text-[#92400E]'
+                          }`}
+                          title={`${m.tamilMonth} • ${m.paksha}`}
+                        >
+                          <ThaliIcon size={11} />
+                          <span>{m.date.slice(5)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {selectedEvent && (

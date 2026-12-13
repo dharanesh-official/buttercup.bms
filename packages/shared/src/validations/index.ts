@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { ContactEntry, EventFeedbackEntry } from '../types';
+import type { ContactEntry, EventFeedbackEntry, EventTodoItem, EventTodoList } from '../types';
 
 /**
  * Normalizes artist category:
@@ -209,7 +209,20 @@ export const VenueSchema = z.object({
 });
 
 export const EventStatusSchema = z.enum(['Completed', 'Not Completed']);
+export const EventPaymentStatusSchema = z.enum(['Pending', 'Completed']).default('Pending');
 export const EventTypeSchema = z.enum(['CORPORATE', 'TICKETED']).default('CORPORATE');
+
+export const PAYMENT_CHECK_MESSAGES = {
+  checking: 'Checking Payment Status...',
+  success: 'Event Marked as Completed Successfully.',
+  pendingError: 'This event cannot be marked as completed until the payment status is completed.'
+} as const;
+
+export function getEventPaymentStatus(
+  ev?: { payment_status?: string | null } | null
+): 'Pending' | 'Completed' {
+  return ev?.payment_status === 'Completed' ? 'Completed' : 'Pending';
+}
 
 export const EventSchema = z.object({
   event_type: EventTypeSchema,
@@ -228,8 +241,16 @@ export const EventSchema = z.object({
     z.coerce.number().min(0, 'Event Budget must be non-negative')
   ),
   self_feedback: z.string().trim().optional().nullable().transform((val) => val || null),
+  payment_status: EventPaymentStatusSchema,
   status: EventStatusSchema.default('Not Completed')
 }).superRefine((data, ctx) => {
+  if (data.status === 'Completed' && data.payment_status !== 'Completed') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: PAYMENT_CHECK_MESSAGES.pendingError,
+      path: ['status']
+    });
+  }
   if (data.event_end_date < data.event_start_date) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -366,9 +387,15 @@ export const CreateUserSchema = z.object({
 });
 
 export const FinanceTransactionTypeSchema = z.enum(['CASH_IN', 'CASH_OUT']);
+export const FinanceAccountTypeSchema = z.enum(['BANK', 'CASH']).default('CASH');
+
+export function normalizeFinanceAccountType(val?: string | null): 'BANK' | 'CASH' {
+  return String(val || '').trim().toUpperCase() === 'BANK' ? 'BANK' : 'CASH';
+}
 
 export const FinanceTransactionSchema = z.object({
   type: FinanceTransactionTypeSchema,
+  account_type: FinanceAccountTypeSchema,
   title: z.string().trim().min(1, 'Title or Reason is required'),
   amount: z.coerce.number().positive('Amount must be greater than 0'),
   transaction_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format'),
@@ -480,4 +507,56 @@ export function formatEventFeedbackText(
   return entries
     .map((item, idx) => `${idx + 1}. ${item.title ? `[${item.title}] ` : ''}${item.note}`)
     .join('\n');
+}
+
+export const EventTodoItemSchema = z.object({
+  description: z.string().trim().min(1, 'Task description is required')
+});
+
+export const EventTodoListSchema = z.object({
+  title: z.string().trim().min(1, 'To-Do list title is required')
+});
+
+/**
+ * Parses multiple event To-Do lists from JSONB array or serialized JSON string.
+ */
+export function parseEventTodoLists(
+  ev?: { todo_lists?: EventTodoList[] | string | null } | null
+): EventTodoList[] {
+  if (!ev || !ev.todo_lists) return [];
+  let rawList: unknown = ev.todo_lists;
+  if (typeof rawList === 'string') {
+    const trimmed = rawList.trim();
+    if (!trimmed) return [];
+    try {
+      rawList = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(rawList)) return [];
+
+  const now = new Date().toISOString();
+  return rawList
+    .map((listItem: any, idx: number): EventTodoList => {
+      const title = String(listItem?.title || '').trim() || `To-Do List ${idx + 1}`;
+      const rawItems = Array.isArray(listItem?.items) ? listItem.items : [];
+      const items: EventTodoItem[] = rawItems
+        .map((task: any, tIdx: number): EventTodoItem => ({
+          id: String(task?.id || `todo_item_${idx}_${tIdx}`),
+          description: String(task?.description || '').trim(),
+          status: task?.status === 'Completed' ? 'Completed' : 'Pending',
+          created_at: String(task?.created_at || now),
+          updated_at: String(task?.updated_at || now)
+        }))
+        .filter((t: EventTodoItem) => t.description.length > 0);
+
+      return {
+        id: String(listItem?.id || `todo_list_${idx + 1}`),
+        title,
+        items,
+        created_at: String(listItem?.created_at || now),
+        updated_at: String(listItem?.updated_at || now)
+      };
+    });
 }

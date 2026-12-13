@@ -54,11 +54,13 @@ export interface Venue {
   city: string;
   description?: string | null;
   photo_url?: string | null;
+  drive_folder_id?: string | null;
   created_at: string;
   updated_at: string;
 }
 
 export type EventStatus = 'Completed' | 'Not Completed';
+export type EventPaymentStatus = 'Pending' | 'Completed';
 export type EventType = 'CORPORATE' | 'TICKETED';
 
 export interface EventRecord {
@@ -77,6 +79,8 @@ export interface EventRecord {
   budget: number;
   description?: string | null;
   self_feedback?: string | null;
+  todo_lists?: EventTodoList[] | string | null;
+  payment_status?: EventPaymentStatus | null;
   status: EventStatus;
   created_at: string;
   updated_at: string;
@@ -161,10 +165,12 @@ export interface EventFinancialSummary {
 }
 
 export type FinanceTransactionType = 'CASH_IN' | 'CASH_OUT';
+export type FinanceAccountType = 'BANK' | 'CASH';
 
 export interface FinanceTransaction {
   id: string;
   type: FinanceTransactionType;
+  account_type?: FinanceAccountType | null;
   title: string;
   amount: number;
   transaction_date: string;
@@ -180,6 +186,14 @@ export interface BCEFinanceSummary {
   totalEventIncome: number;
   totalEventExpenses: number;
   currentCashInHand: number;
+  openingBankBalance: number;
+  openingCashBalance: number;
+  bankCashIn: number;
+  bankCashOut: number;
+  cashCashIn: number;
+  cashCashOut: number;
+  bankBalance: number;
+  cashBalance: number;
 }
 
 export interface CalendarTask {
@@ -194,6 +208,67 @@ export interface EventFeedbackEntry {
   id: string;
   title?: string | null;
   note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type EventTodoStatus = 'Pending' | 'Completed';
+
+export interface EventTodoItem {
+  id: string;
+  description: string;
+  status: EventTodoStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EventTodoList {
+  id: string;
+  title: string;
+  items: EventTodoItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type DriveUploadKind = 'VENUE_PHOTO' | 'INVOICE';
+
+export interface VenuePhoto {
+  id: string;
+  venue_id: string;
+  file_name: string;
+  original_name?: string | null;
+  drive_file_id: string;
+  drive_folder_id: string;
+  mime_type: string;
+  file_size_bytes: number;
+  width?: number | null;
+  height?: number | null;
+  idempotency_key?: string | null;
+  uploaded_by?: string | null;
+  uploaded_by_email?: string | null;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InvoiceRecord {
+  id: string;
+  title: string;
+  invoice_date: string;
+  invoice_year: number;
+  file_name: string;
+  original_name?: string | null;
+  drive_file_id: string;
+  drive_folder_id: string;
+  mime_type: string;
+  file_size_bytes: number;
+  notes?: string | null;
+  idempotency_key?: string | null;
+  uploaded_by?: string | null;
+  uploaded_by_email?: string | null;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
   created_at: string;
   updated_at: string;
 }

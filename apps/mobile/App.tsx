@@ -27,6 +27,7 @@ import { VenuesScreen } from './src/screens/VenuesScreen';
 import { BCEFinanceScreen } from './src/screens/BCEFinanceScreen';
 import { FeedbackScreen } from './src/screens/FeedbackScreen';
 import { UserManagementScreen } from './src/screens/UserManagementScreen';
+import { InvoicesScreen } from './src/screens/InvoicesScreen';
 import { setupRealtimeSync } from './src/lib/realtimeSync';
 
 import {
@@ -40,6 +41,7 @@ import {
   Landmark,
   MessageSquare,
   ShieldCheck,
+  Receipt,
   LogOut,
   ChevronRight,
   ArrowLeft,
@@ -148,6 +150,13 @@ function MobileAppMain() {
         icon: ShieldCheck,
         adminOnly: true,
         badge: isSuperAdmin ? 'SUPER ADMIN' : 'ADMIN'
+      },
+      {
+        id: 'invoices',
+        label: 'Invoice Management',
+        icon: Receipt,
+        adminOnly: true,
+        badge: isSuperAdmin ? 'SUPER ADMIN' : 'ADMIN'
       }
     ];
 
@@ -177,6 +186,8 @@ function MobileAppMain() {
         return 'Self Feedback & Notes';
       case 'users':
         return isSuperAdmin ? 'User Management & Audit' : 'Staff Management';
+      case 'invoices':
+        return 'Invoice Management';
       default:
         return 'Buttercup Events';
     }
@@ -263,6 +274,7 @@ function MobileAppMain() {
         {activeTab === 'finance' && <BCEFinanceScreen />}
         {activeTab === 'feedback' && <FeedbackScreen />}
         {activeTab === 'users' && isAdmin && <UserManagementScreen />}
+        {activeTab === 'invoices' && isAdmin && <InvoicesScreen />}
       </View>
 
       {/* Bottom Quick Touch Navigation */}

@@ -1,5 +1,7 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { AppState, AppStateStatus } from 'react-native';
 import { User, Session } from '@supabase/supabase-js';
+import * as FileSystem from 'expo-file-system';
 import { supabase, isLiveSupabase } from '../lib/supabase';
 import { mobileStore } from '../lib/mobileStore';
 import { Profile } from '@buttercup/shared';
@@ -16,6 +18,52 @@ interface MobileAuthContextType {
   signOut: () => Promise<void>;
 }
 
+const PERSISTED_USER_FILE = FileSystem.documentDirectory
+  ? `${FileSystem.documentDirectory}buttercup_mobile_user_session.json`
+  : null;
+
+interface PersistedMobileSession {
+  user: User | Profile;
+  profile: Profile;
+}
+
+async function readPersistedUser(): Promise<PersistedMobileSession | null> {
+  if (!PERSISTED_USER_FILE) return null;
+  try {
+    const info = await FileSystem.getInfoAsync(PERSISTED_USER_FILE);
+    if (!info.exists) return null;
+    const raw = await FileSystem.readAsStringAsync(PERSISTED_USER_FILE);
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.user && parsed.profile) {
+      return parsed as PersistedMobileSession;
+    }
+  } catch {
+    // Ignore corrupt file
+  }
+  return null;
+}
+
+async function writePersistedUser(payload: PersistedMobileSession): Promise<void> {
+  if (!PERSISTED_USER_FILE) return;
+  try {
+    await FileSystem.writeAsStringAsync(PERSISTED_USER_FILE, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+async function clearPersistedUser(): Promise<void> {
+  if (!PERSISTED_USER_FILE) return;
+  try {
+    const info = await FileSystem.getInfoAsync(PERSISTED_USER_FILE);
+    if (info.exists) {
+      await FileSystem.deleteAsync(PERSISTED_USER_FILE, { idempotent: true });
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 const MobileAuthContext = createContext<MobileAuthContextType | undefined>(undefined);
 
 export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -23,88 +71,156 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [profile, setProfile] = useState<Profile | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const manualSignOutRef = useRef(false);
 
-  const fetchProfile = async (userId: string, userEmail?: string, metadataName?: string) => {
+  const buildFallbackProfile = (userId: string, userEmail?: string, metadataName?: string): Profile => {
+    const emailLower = (userEmail || '').toLowerCase();
+    const isDefaultSuper = emailLower === 'info.dheerandharanesh@gmail.com';
+    const isDefaultAdmin = emailLower === 'buttercup.bms@gmail.com' || emailLower === 'buttercup.bsm@gmail.com';
+    const role = isDefaultSuper ? 'SUPER_ADMIN' : isDefaultAdmin ? 'ADMIN' : 'STAFF';
+
+    return {
+      id: userId,
+      email: userEmail || '',
+      full_name:
+        metadataName ||
+        (isDefaultSuper ? 'Super Administrator' : isDefaultAdmin ? 'Admin Operator' : 'Staff User'),
+      role: role as any,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+  };
+
+  const fetchProfile = async (
+    authUser: User,
+    userEmail?: string,
+    metadataName?: string
+  ): Promise<Profile> => {
     try {
       if (!isLiveSupabase) {
-        const local = mobileStore.getProfiles().find(p => p.id === userId || p.email === userEmail);
+        const local = mobileStore
+          .getProfiles()
+          .find((p) => p.id === authUser.id || p.email === userEmail);
         if (local) {
           setProfile(local);
-          return;
+          await writePersistedUser({ user: authUser, profile: local });
+          return local;
         }
       }
 
       const { data, error } = await supabase
         .from('profiles')
         .select('*')
-        .eq('id', userId)
+        .eq('id', authUser.id)
         .maybeSingle();
 
       if (error) {
         console.warn('Error fetching profile from Supabase:', error);
       }
 
-      if (data) {
-        setProfile(data as Profile);
-      } else {
-        // Fallback profile if profile row creation was delayed
-        const isDefaultSuper = userEmail?.toLowerCase() === 'info.dheerandharanesh@gmail.com';
-        const isDefaultAdmin = userEmail?.toLowerCase() === 'buttercup.bms@gmail.com' || userEmail?.toLowerCase() === 'buttercup.bsm@gmail.com';
-        const role = isDefaultSuper ? 'SUPER_ADMIN' : isDefaultAdmin ? 'ADMIN' : 'STAFF';
+      const resolvedProfile = data
+        ? (data as Profile)
+        : buildFallbackProfile(authUser.id, userEmail, metadataName);
 
-        setProfile({
-          id: userId,
-          email: userEmail || '',
-          full_name: metadataName || (isDefaultSuper ? 'Super Administrator' : isDefaultAdmin ? 'Admin Operator' : 'Staff User'),
-          role: role as any,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString()
-        });
-      }
+      setProfile(resolvedProfile);
+      await writePersistedUser({ user: authUser, profile: resolvedProfile });
+      return resolvedProfile;
     } catch (err) {
       console.error('Failed to load profile:', err);
+      const fallback = buildFallbackProfile(authUser.id, userEmail, metadataName);
+      setProfile(fallback);
+      await writePersistedUser({ user: authUser, profile: fallback });
+      return fallback;
     }
   };
 
   useEffect(() => {
-    // 1. Check existing active session
-    supabase.auth.getSession().then(({ data: { session: existingSession } }) => {
-      setSession(existingSession);
-      if (existingSession?.user) {
-        setUser(existingSession.user);
-        fetchProfile(
-          existingSession.user.id,
-          existingSession.user.email,
-          existingSession.user.user_metadata?.full_name
-        ).finally(() => setIsLoading(false));
+    let mounted = true;
+
+    const initializeSession = async () => {
+      try {
+        // 1. Restore existing persistent Supabase session if present
+        const {
+          data: { session: existingSession }
+        } = await supabase.auth.getSession();
+
+        if (!mounted) return;
+
+        if (existingSession?.user) {
+          setSession(existingSession);
+          setUser(existingSession.user);
+          await fetchProfile(
+            existingSession.user,
+            existingSession.user.email,
+            existingSession.user.user_metadata?.full_name
+          );
+          if (mounted) setIsLoading(false);
+          return;
+        }
+
+        // 2. Fallback to persisted user session so Mobile users stay logged in
+        // regardless of inactivity or app restarts until they manually log out.
+        const saved = await readPersistedUser();
+        if (saved && mounted) {
+          setUser(saved.user);
+          setProfile(saved.profile);
+        }
+      } finally {
+        if (mounted) setIsLoading(false);
+      }
+    };
+
+    initializeSession();
+
+    // Keep Supabase token refreshed seamlessly while app is active; never force auto-logout
+    if (isLiveSupabase) {
+      supabase.auth.startAutoRefresh();
+    }
+
+    const appStateSub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      if (!isLiveSupabase) return;
+      if (nextState === 'active') {
+        supabase.auth.startAutoRefresh();
       } else {
-        setIsLoading(false);
+        supabase.auth.stopAutoRefresh();
       }
     });
 
-    // 2. Listen to real-time auth state changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, currentSession) => {
-      setSession(currentSession);
+    // Listen to auth state changes, ignoring passive sign-out unless manually triggered
+    const {
+      data: { subscription }
+    } = supabase.auth.onAuthStateChange((event, currentSession) => {
+      if (!mounted) return;
+
       if (currentSession?.user) {
+        manualSignOutRef.current = false;
+        setSession(currentSession);
         setUser(currentSession.user);
         fetchProfile(
-          currentSession.user.id,
+          currentSession.user,
           currentSession.user.email,
           currentSession.user.user_metadata?.full_name
         );
-      } else {
+      } else if (event === 'SIGNED_OUT' && manualSignOutRef.current) {
+        setSession(null);
         setUser(null);
         setProfile(null);
       }
     });
 
     return () => {
+      mounted = false;
+      appStateSub.remove();
       subscription.unsubscribe();
+      if (isLiveSupabase) {
+        supabase.auth.stopAutoRefresh();
+      }
     };
   }, []);
 
   const signIn = async (email: string, password?: string): Promise<{ error: string | null }> => {
     setIsLoading(true);
+    manualSignOutRef.current = false;
     try {
       const cleanEmail = email.trim();
       const pwd = password || 'Lakshmiya@1414';
@@ -123,26 +239,31 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         if (data.user) {
           setUser(data.user);
           setSession(data.session);
-          await fetchProfile(data.user.id, data.user.email, data.user.user_metadata?.full_name);
+          await fetchProfile(data.user, data.user.email, data.user.user_metadata?.full_name);
         }
       } else {
-        // Offline demo login fallback
         const mockRole = cleanEmail.includes('dheeran')
           ? 'SUPER_ADMIN'
           : cleanEmail.includes('bms') || cleanEmail.includes('bsm') || cleanEmail.includes('admin')
-          ? 'ADMIN'
-          : 'STAFF';
+            ? 'ADMIN'
+            : 'STAFF';
 
         const mockProf: Profile = {
           id: 'u_' + cleanEmail,
           email: cleanEmail,
-          full_name: mockRole === 'SUPER_ADMIN' ? 'Super Administrator' : mockRole === 'ADMIN' ? 'Admin Operator' : 'Staff User',
+          full_name:
+            mockRole === 'SUPER_ADMIN'
+              ? 'Super Administrator'
+              : mockRole === 'ADMIN'
+                ? 'Admin Operator'
+                : 'Staff User',
           role: mockRole as any,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
         };
         setUser(mockProf);
         setProfile(mockProf);
+        await writePersistedUser({ user: mockProf, profile: mockProf });
       }
 
       setIsLoading(false);
@@ -155,10 +276,12 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const signOut = async () => {
     setIsLoading(true);
+    manualSignOutRef.current = true;
+    await clearPersistedUser();
     try {
       await supabase.auth.signOut();
-    } catch (e) {
-      // ignore
+    } catch {
+      // Ignore network errors during manual sign out
     }
     setUser(null);
     setProfile(null);
@@ -166,9 +289,11 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setIsLoading(false);
   };
 
-  const isSuperAdmin = profile?.role === 'SUPER_ADMIN' || user?.email?.toLowerCase() === 'info.dheerandharanesh@gmail.com';
+  const isSuperAdmin =
+    profile?.role === 'SUPER_ADMIN' || user?.email?.toLowerCase() === 'info.dheerandharanesh@gmail.com';
   const isAdmin = isSuperAdmin || profile?.role === 'ADMIN';
-  const isStaff = profile?.role === 'STAFF' || profile?.role === 'NORMAL_USER' || (!isSuperAdmin && !isAdmin);
+  const isStaff =
+    profile?.role === 'STAFF' || profile?.role === 'NORMAL_USER' || (!isSuperAdmin && !isAdmin);
 
   return (
     <MobileAuthContext.Provider
