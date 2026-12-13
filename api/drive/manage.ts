@@ -41,6 +41,12 @@ interface ManageBody {
   notes?: string | null;
 }
 
+export const config = {
+  api: {
+    bodyParser: false
+  }
+};
+
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   if (handlePreflight(req, res)) return;
 

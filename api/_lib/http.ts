@@ -50,6 +50,20 @@ export async function readRawBody(
     }
     return preParsedBody;
   }
+  if (typeof preParsedBody === 'string') {
+    const buf = Buffer.from(preParsedBody, 'utf8');
+    if (buf.length > maxBytes) {
+      throw new PayloadTooLargeError('Request payload exceeds maximum limit.');
+    }
+    return buf;
+  }
+  if (preParsedBody && typeof preParsedBody === 'object') {
+    const buf = Buffer.from(JSON.stringify(preParsedBody), 'utf8');
+    if (buf.length > maxBytes) {
+      throw new PayloadTooLargeError('Request payload exceeds maximum limit.');
+    }
+    return buf;
+  }
 
   const chunks: Buffer[] = [];
   let total = 0;
