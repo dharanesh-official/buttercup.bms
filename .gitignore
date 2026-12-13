@@ -54,3 +54,4 @@ web-build/
 *.pem
 .turbo
 .cache
+Token secret.txt
