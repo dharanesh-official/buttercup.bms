@@ -29,7 +29,9 @@ export async function supabaseServiceFetch(
   const { url, serviceKey } = getSupabaseConfig();
   const headers = new Headers(init.headers);
   headers.set('apikey', serviceKey);
-  headers.set('Authorization', `Bearer ${serviceKey}`);
+  if (!serviceKey.startsWith('sb_secret_')) {
+    headers.set('Authorization', `Bearer ${serviceKey}`);
+  }
   if (!headers.has('Content-Type') && init.body) {
     headers.set('Content-Type', 'application/json');
   }

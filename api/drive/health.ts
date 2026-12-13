@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { handlePreflight, sendJson } from '../_lib/http';
+import { getQueryParams, handlePreflight, sendJson } from '../_lib/http';
+import { getAccessToken } from '../_lib/googleDrive';
+import { supabaseServiceFetch } from '../_lib/supabaseAdmin';
 
-export default function handler(req: IncomingMessage, res: ServerResponse) {
+export default async function handler(req: IncomingMessage, res: ServerResponse) {
   if (handlePreflight(req, res)) return;
 
   const hasSupabaseUrl = Boolean(
@@ -19,22 +21,92 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
       process.env.GOOGLE_CLIENT_SECRET
   );
 
+  const basicReady =
+    hasSupabaseUrl &&
+    hasSupabaseServiceKey &&
+    hasGoogleClientId &&
+    hasGoogleClientSecret &&
+    hasGoogleRefreshToken &&
+    hasSigningSecret;
+
+  const deep = getQueryParams(req).get('deep') === '1';
+  if (!deep) {
+    return sendJson(res, 200, {
+      ok: true,
+      ready: basicReady,
+      checks: {
+        supabaseUrl: hasSupabaseUrl,
+        supabaseServiceRoleKey: hasSupabaseServiceKey,
+        googleClientId: hasGoogleClientId,
+        googleClientSecret: hasGoogleClientSecret,
+        googleRefreshToken: hasGoogleRefreshToken,
+        signingSecret: hasSigningSecret
+      }
+    });
+  }
+
+  let dbStatus = 0;
+  let dbOk = false;
+  let dbHint = '';
+  try {
+    const dbResp = await supabaseServiceFetch('/rest/v1/invoices?select=id&limit=1');
+    dbStatus = dbResp.status;
+    dbOk = dbResp.ok;
+    if (!dbResp.ok) {
+      const errTxt = await dbResp.text().catch(() => '');
+      if (errTxt.includes('42P01') || errTxt.includes('does not exist') || dbResp.status === 404) {
+        dbHint = 'Run upgrade_v8_drive_venues_invoices.sql in Supabase SQL Editor.';
+      } else if (dbResp.status === 401 || dbResp.status === 403) {
+        dbHint = 'Check SUPABASE_SERVICE_ROLE_KEY validity.';
+      } else {
+        dbHint = `HTTP ${dbResp.status}`;
+      }
+    }
+  } catch {
+    dbHint = 'Supabase unreachable';
+  }
+
+  let oauthOk = false;
+  let oauthHint = '';
+  let driveApiOk = false;
+  let driveApiHint = '';
+  try {
+    const token = await getAccessToken(true);
+    oauthOk = true;
+    const driveResp = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
+      {
+        headers: { Authorization: `Bearer ${token}` }
+      }
+    );
+    driveApiOk = driveResp.ok;
+    if (!driveResp.ok) {
+      const dJson = (await driveResp.json().catch(() => ({}))) as {
+        error?: { message?: string; status?: string };
+      };
+      driveApiHint = dJson?.error?.status || `HTTP ${driveResp.status}`;
+    }
+  } catch (err: unknown) {
+    oauthHint = err instanceof Error ? err.message : 'OAuth check failed';
+  }
+
   return sendJson(res, 200, {
     ok: true,
-    ready:
-      hasSupabaseUrl &&
-      hasSupabaseServiceKey &&
-      hasGoogleClientId &&
-      hasGoogleClientSecret &&
-      hasGoogleRefreshToken &&
-      hasSigningSecret,
+    ready: basicReady && dbOk && oauthOk && driveApiOk,
     checks: {
       supabaseUrl: hasSupabaseUrl,
       supabaseServiceRoleKey: hasSupabaseServiceKey,
       googleClientId: hasGoogleClientId,
       googleClientSecret: hasGoogleClientSecret,
       googleRefreshToken: hasGoogleRefreshToken,
-      signingSecret: hasSigningSecret
+      signingSecret: hasSigningSecret,
+      dbOk,
+      dbStatus,
+      dbHint,
+      oauthOk,
+      oauthHint,
+      driveApiOk,
+      driveApiHint
     }
   });
 }

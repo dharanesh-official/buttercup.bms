@@ -304,9 +304,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return sendError(res, 413, err.message);
     }
     const safeMsg =
-      err instanceof Error && err.message.startsWith('Google Drive')
-        ? err.message
-        : err instanceof Error && err.message.includes('configured')
+      err instanceof Error &&
+      (err.message.startsWith('Google Drive') ||
+        err.message.startsWith('Could not prepare Google Drive') ||
+        err.message.startsWith('Could not initialize Google Drive') ||
+        err.message.startsWith('Failed to save file metadata') ||
+        err.message.includes('configured') ||
+        err.message.includes('missing'))
         ? err.message
         : 'Upload could not be completed. Please try again.';
     return sendError(res, 500, safeMsg);

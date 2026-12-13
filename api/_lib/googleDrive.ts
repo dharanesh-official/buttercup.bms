@@ -21,7 +21,7 @@ function getGoogleOAuthCredentials(): {
   return { clientId, clientSecret, refreshToken };
 }
 
-async function getAccessToken(forceRefresh: boolean = false): Promise<string> {
+export async function getAccessToken(forceRefresh: boolean = false): Promise<string> {
   if (!forceRefresh && cachedAccessToken && cachedAccessToken.expiresAt > Date.now() + 60_000) {
     return cachedAccessToken.token;
   }
@@ -41,7 +41,9 @@ async function getAccessToken(forceRefresh: boolean = false): Promise<string> {
   });
 
   if (!resp.ok) {
-    throw new Error('Unable to authenticate with Google Drive API.');
+    const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+    const code = errJson?.error ? ` (${errJson.error})` : '';
+    throw new Error(`Google Drive OAuth authentication failed${code}. Check Client ID, Secret, and Refresh Token in Vercel.`);
   }
 
   const data = (await resp.json()) as { access_token?: string; expires_in?: number };
