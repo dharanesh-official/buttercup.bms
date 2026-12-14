@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -28,13 +28,16 @@ import {
 } from '@buttercup/shared';
 import {
   getMobileSignedDriveUrl,
+  isUploadCancelledError,
   manageMobileDriveRecord,
   uploadMobileUriToDrive
 } from '../lib/driveClient';
 import { SecureDriveImage } from '../components/SecureDriveImage';
 import { DatePickerField } from '../components/DatePickerField';
+import { CircularUploadProgress } from '../components/CircularUploadProgress';
 import {
   Camera,
+  CheckCircle2,
   Download,
   Edit2,
   Eye,
@@ -82,6 +85,9 @@ export const InvoicesScreen: React.FC = () => {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [uploadCancelPromptOpen, setUploadCancelPromptOpen] = useState(false);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   // Preview modal
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
@@ -190,9 +196,15 @@ export const InvoicesScreen: React.FC = () => {
     });
     if (!result.canceled && result.assets?.[0]) {
       const a = result.assets[0];
+      const fileName = a.fileName || `invoice_cam_${Date.now()}.jpg`;
+      if (a.fileSize && a.fileSize > DRIVE_MAX_INVOICE_BYTES) {
+        setPickedAsset(null);
+        setFormError(`"${fileName}" exceeds the 2.5 MB maximum size limit for invoices.`);
+        return;
+      }
       setPickedAsset({
         uri: a.uri,
-        name: a.fileName || `invoice_cam_${Date.now()}.jpg`,
+        name: fileName,
         mimeType: a.mimeType || 'image/jpeg',
         size: a.fileSize || null
       });
@@ -213,9 +225,15 @@ export const InvoicesScreen: React.FC = () => {
     });
     if (!result.canceled && result.assets?.[0]) {
       const a = result.assets[0];
+      const fileName = a.fileName || `invoice_img_${Date.now()}.jpg`;
+      if (a.fileSize && a.fileSize > DRIVE_MAX_INVOICE_BYTES) {
+        setPickedAsset(null);
+        setFormError(`"${fileName}" exceeds the 2.5 MB maximum size limit for invoices.`);
+        return;
+      }
       setPickedAsset({
         uri: a.uri,
-        name: a.fileName || `invoice_img_${Date.now()}.jpg`,
+        name: fileName,
         mimeType: a.mimeType || 'image/jpeg',
         size: a.fileSize || null
       });
@@ -235,9 +253,15 @@ export const InvoicesScreen: React.FC = () => {
     });
     if (!result.canceled && result.assets?.[0]) {
       const d = result.assets[0];
+      const fileName = d.name || `invoice_doc_${Date.now()}.pdf`;
+      if (d.size && d.size > DRIVE_MAX_INVOICE_BYTES) {
+        setPickedAsset(null);
+        setFormError(`"${fileName}" exceeds the 2.5 MB maximum size limit for invoices.`);
+        return;
+      }
       setPickedAsset({
         uri: d.uri,
-        name: d.name || `invoice_doc_${Date.now()}.pdf`,
+        name: fileName,
         mimeType: d.mimeType || null,
         size: d.size || null
       });
@@ -270,10 +294,14 @@ export const InvoicesScreen: React.FC = () => {
           return;
         }
         if (pickedAsset.size && pickedAsset.size > DRIVE_MAX_INVOICE_BYTES) {
-          setFormError('Selected file exceeds 15 MB limit.');
+          setFormError(`"${pickedAsset.name}" exceeds the 2.5 MB maximum size limit for invoices.`);
           setIsSubmitting(false);
           return;
         }
+        setUploadProgress(0);
+        setUploadCancelPromptOpen(false);
+        const controller = new AbortController();
+        uploadAbortRef.current = controller;
         await uploadMobileUriToDrive<InvoiceRecord>({
           kind: 'INVOICE',
           uri: pickedAsset.uri,
@@ -283,17 +311,27 @@ export const InvoicesScreen: React.FC = () => {
           title: title.trim(),
           invoiceDate,
           notes: notes.trim() || null,
-          onProgress: setUploadProgress
+          onProgress: setUploadProgress,
+          signal: controller.signal
         });
         const yearFolder = getInvoiceYearFolderName(getInvoiceYearFromDate(invoiceDate));
-        Alert.alert('Uploaded', `Invoice saved to Google Drive (${yearFolder}).`);
+        const msg = `Invoice uploaded successfully to Google Drive (${yearFolder}).`;
+        setSuccessMessage(msg);
+        setTimeout(() => setSuccessMessage(null), 5000);
+        Alert.alert('Upload Complete', msg);
       }
 
       await queryClient.invalidateQueries({ queryKey: ['mobile-invoices'] });
       setModalVisible(false);
     } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : 'Failed to process invoice.');
+      if (isUploadCancelledError(err)) {
+        setFormError('Upload was cancelled.');
+      } else {
+        setFormError(err instanceof Error ? err.message : 'Failed to process invoice.');
+      }
     } finally {
+      uploadAbortRef.current = null;
+      setUploadCancelPromptOpen(false);
       setIsSubmitting(false);
     }
   };
@@ -405,6 +443,16 @@ export const InvoicesScreen: React.FC = () => {
           </TouchableOpacity>
         </View>
       </View>
+
+      {successMessage ? (
+        <View style={styles.successBanner}>
+          <CheckCircle2 size={15} color="#047857" />
+          <Text style={styles.successText}>{successMessage}</Text>
+          <TouchableOpacity onPress={() => setSuccessMessage(null)}>
+            <X size={14} color="#047857" />
+          </TouchableOpacity>
+        </View>
+      ) : null}
 
       {queryError ? (
         <View style={styles.errorBanner}>
@@ -564,7 +612,18 @@ export const InvoicesScreen: React.FC = () => {
       />
 
       {/* Upload / Edit Modal */}
-      <Modal visible={modalVisible} transparent animationType="slide" onRequestClose={() => setModalVisible(false)}>
+      <Modal
+        visible={modalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (isSubmitting && !editingInvoice) {
+            setUploadCancelPromptOpen(true);
+          } else if (!isSubmitting) {
+            setModalVisible(false);
+          }
+        }}
+      >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
@@ -616,17 +675,29 @@ export const InvoicesScreen: React.FC = () => {
 
               {!editingInvoice && (
                 <View style={{ marginTop: 12 }}>
-                  <Text style={styles.label}>Choose Invoice Source *</Text>
+                  <Text style={styles.label}>Choose Invoice Source * (Max 2.5 MB)</Text>
                   <View style={styles.sourceButtonsRow}>
-                    <TouchableOpacity style={styles.sourceBtn} onPress={handleCaptureCamera}>
+                    <TouchableOpacity
+                      style={[styles.sourceBtn, isSubmitting && { opacity: 0.5 }]}
+                      disabled={isSubmitting}
+                      onPress={handleCaptureCamera}
+                    >
                       <Camera size={18} color={colors.primary} />
                       <Text style={styles.sourceBtnText}>Camera</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity style={styles.sourceBtn} onPress={handleChooseGallery}>
+                    <TouchableOpacity
+                      style={[styles.sourceBtn, isSubmitting && { opacity: 0.5 }]}
+                      disabled={isSubmitting}
+                      onPress={handleChooseGallery}
+                    >
                       <ImageIcon size={18} color="#2563EB" />
                       <Text style={styles.sourceBtnText}>Gallery</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity style={styles.sourceBtn} onPress={handlePickDocument}>
+                    <TouchableOpacity
+                      style={[styles.sourceBtn, isSubmitting && { opacity: 0.5 }]}
+                      disabled={isSubmitting}
+                      onPress={handlePickDocument}
+                    >
                       <FileText size={18} color="#047857" />
                       <Text style={styles.sourceBtnText}>Document</Text>
                     </TouchableOpacity>
@@ -639,20 +710,11 @@ export const InvoicesScreen: React.FC = () => {
                         {pickedAsset.name}
                         {pickedAsset.size ? ` (${formatBytes(pickedAsset.size)})` : ''}
                       </Text>
-                      <TouchableOpacity onPress={() => setPickedAsset(null)}>
-                        <X size={14} color={colors.textMuted} />
-                      </TouchableOpacity>
-                    </View>
-                  ) : null}
-
-                  {isSubmitting ? (
-                    <View style={{ marginTop: 10, gap: 4 }}>
-                      <Text style={{ fontSize: 11, fontWeight: '700', color: colors.textSecondary }}>
-                        Uploading securely to Google Drive ({uploadProgress}%)...
-                      </Text>
-                      <View style={styles.progressTrack}>
-                        <View style={[styles.progressFill, { width: `${uploadProgress}%` }]} />
-                      </View>
+                      {!isSubmitting ? (
+                        <TouchableOpacity onPress={() => setPickedAsset(null)}>
+                          <X size={14} color={colors.textMuted} />
+                        </TouchableOpacity>
+                      ) : null}
                     </View>
                   ) : null}
                 </View>
@@ -682,6 +744,16 @@ export const InvoicesScreen: React.FC = () => {
               </TouchableOpacity>
             </View>
           </View>
+
+          {isSubmitting && !editingInvoice ? (
+            <CircularUploadProgress
+              progress={uploadProgress}
+              label="Uploading invoice securely to Google Drive..."
+              cancelPromptOpen={uploadCancelPromptOpen}
+              onCancelPromptChange={setUploadCancelPromptOpen}
+              onConfirmCancel={() => uploadAbortRef.current?.abort()}
+            />
+          ) : null}
         </View>
       </Modal>
 
@@ -787,6 +859,19 @@ const styles = StyleSheet.create({
     marginBottom: 8
   },
   errorText: { fontSize: 11, color: colors.primary, fontWeight: '600' },
+  successBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 12,
+    marginTop: 10,
+    padding: 10,
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+    borderRadius: 6
+  },
+  successText: { flex: 1, fontSize: 11, color: '#065F46', fontWeight: '700' },
   filterSection: {
     paddingHorizontal: 12,
     paddingVertical: 10,

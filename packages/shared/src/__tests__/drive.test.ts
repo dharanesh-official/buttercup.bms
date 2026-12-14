@@ -77,13 +77,43 @@ test('Magic Byte File Validation Accepts Real Media/PDF and Blocks Spoofed Execu
   });
   assert.equal(blockedSvg.ok, false);
 
-  // Oversize blocked (>10 MB for Venue)
-  const tooLarge = validateUploadFileSpec({
+  // Exact 2.5 MB allowed for both venue photo and invoice
+  const exactLimitJpg = validateUploadFileSpec({
+    kind: 'VENUE_PHOTO',
+    fileName: 'exact.jpg',
+    claimedMime: 'image/jpeg',
+    sizeBytes: 2.5 * 1024 * 1024,
+    headerBytes: realJpeg
+  });
+  assert.equal(exactLimitJpg.ok, true);
+
+  const exactLimitPdf = validateUploadFileSpec({
+    kind: 'INVOICE',
+    fileName: 'exact.pdf',
+    claimedMime: 'application/pdf',
+    sizeBytes: 2.5 * 1024 * 1024,
+    headerBytes: realPdf
+  });
+  assert.equal(exactLimitPdf.ok, true);
+
+  // Oversize blocked (>2.5 MB for Venue and Invoice)
+  const tooLargeVenue = validateUploadFileSpec({
     kind: 'VENUE_PHOTO',
     fileName: 'huge.jpg',
     claimedMime: 'image/jpeg',
-    sizeBytes: 11 * 1024 * 1024,
+    sizeBytes: 2.5 * 1024 * 1024 + 1,
     headerBytes: realJpeg
   });
-  assert.equal(tooLarge.ok, false);
+  assert.equal(tooLargeVenue.ok, false);
+  assert.match(tooLargeVenue.error, /2\.5 MB/);
+
+  const tooLargeInvoice = validateUploadFileSpec({
+    kind: 'INVOICE',
+    fileName: 'huge.pdf',
+    claimedMime: 'application/pdf',
+    sizeBytes: 2.5 * 1024 * 1024 + 1,
+    headerBytes: realPdf
+  });
+  assert.equal(tooLargeInvoice.ok, false);
+  assert.match(tooLargeInvoice.error, /2\.5 MB/);
 });

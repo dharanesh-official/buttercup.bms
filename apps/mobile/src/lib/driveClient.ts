@@ -1,4 +1,6 @@
 import {
+  DRIVE_MAX_INVOICE_BYTES,
+  DRIVE_MAX_VENUE_PHOTO_BYTES,
   DRIVE_UPLOAD_CHUNK_BYTES,
   DriveUploadKind,
   InvoiceRecord,
@@ -21,6 +23,45 @@ async function getMobileAuthToken(): Promise<string> {
   return token;
 }
 
+export class UploadCancelledError extends Error {
+  constructor(message: string = 'Upload was cancelled.') {
+    super(message);
+    this.name = 'UploadCancelledError';
+  }
+}
+
+export function isUploadCancelledError(err: unknown): boolean {
+  if (err instanceof UploadCancelledError) return true;
+  if (err && typeof err === 'object' && 'name' in err && (err as { name?: string }).name === 'AbortError') {
+    return true;
+  }
+  return false;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new UploadCancelledError();
+  }
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new UploadCancelledError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new UploadCancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function fetchWithRetry(
   url: string,
   init: RequestInit,
@@ -28,17 +69,21 @@ async function fetchWithRetry(
 ): Promise<Response> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    throwIfAborted(init.signal ?? undefined);
     try {
       const resp = await fetch(url, init);
       if (resp.status >= 500 && attempt < retries) {
-        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        await sleepWithAbort(400 * (attempt + 1), init.signal ?? undefined);
         continue;
       }
       return resp;
     } catch (err) {
+      if (isUploadCancelledError(err) || init.signal?.aborted) {
+        throw new UploadCancelledError();
+      }
       lastErr = err;
       if (attempt >= retries) throw err;
-      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      await sleepWithAbort(400 * (attempt + 1), init.signal ?? undefined);
     }
   }
   throw lastErr || new Error('Connection interrupted while contacting Drive backend.');
@@ -57,7 +102,9 @@ export async function uploadMobileUriToDrive<T = VenuePhoto | InvoiceRecord>(par
   invoiceDate?: string;
   notes?: string | null;
   onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
 }): Promise<T> {
+  throwIfAborted(params.signal);
   const accessToken = await getMobileAuthToken();
   const apiBase = getMobileApiBaseUrl();
 
@@ -86,6 +133,14 @@ export async function uploadMobileUriToDrive<T = VenuePhoto | InvoiceRecord>(par
 
   if (!totalBytes || totalBytes <= 0) {
     throw new Error('Selected file appears empty or unreadable.');
+  }
+
+  const maxBytes =
+    params.kind === 'VENUE_PHOTO' ? DRIVE_MAX_VENUE_PHOTO_BYTES : DRIVE_MAX_INVOICE_BYTES;
+  if (totalBytes > maxBytes) {
+    throw new Error(
+      `Selected file (${(totalBytes / (1024 * 1024)).toFixed(2)} MB) exceeds the 2.5 MB maximum size limit.`
+    );
   }
 
   const idempotencyKey = `mob_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
@@ -121,7 +176,8 @@ export async function uploadMobileUriToDrive<T = VenuePhoto | InvoiceRecord>(par
     body: JSON.stringify({
       meta: metaPayload,
       chunk_base64: firstB64
-    })
+    }),
+    signal: params.signal
   });
 
   const initJson = await initResp.json().catch(() => ({}));
@@ -138,6 +194,7 @@ export async function uploadMobileUriToDrive<T = VenuePhoto | InvoiceRecord>(par
   let nextOffset = Number(initJson.nextOffset || firstChunkLength);
 
   while (nextOffset < totalBytes) {
+    throwIfAborted(params.signal);
     const chunkLen = Math.min(DRIVE_UPLOAD_CHUNK_BYTES, totalBytes - nextOffset);
     const chunkB64 = await FileSystem.readAsStringAsync(readableUri, {
       encoding: FileSystem.EncodingType.Base64,
@@ -155,7 +212,8 @@ export async function uploadMobileUriToDrive<T = VenuePhoto | InvoiceRecord>(par
         upload_session_token: sessionToken,
         chunk_offset: nextOffset,
         chunk_base64: chunkB64
-      })
+      }),
+      signal: params.signal
     });
 
     const chunkJson = await chunkResp.json().catch(() => ({}));

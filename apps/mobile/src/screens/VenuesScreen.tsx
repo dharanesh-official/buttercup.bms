@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   StyleSheet,
   Text,
@@ -11,8 +11,7 @@ import {
   Image,
   Linking,
   Alert,
-  Dimensions,
-  ActivityIndicator
+  Dimensions
 } from 'react-native';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import * as ImagePicker from 'expo-image-picker';
@@ -33,11 +32,13 @@ import {
   mergeCityNames
 } from '@buttercup/shared';
 import {
+  isUploadCancelledError,
   manageMobileDriveRecord,
   uploadMobileUriToDrive
 } from '../lib/driveClient';
 import { SecureDriveImage } from '../components/SecureDriveImage';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
+import { CircularUploadProgress } from '../components/CircularUploadProgress';
 import { saveMobileCityName, useMobileSavedCities } from '../lib/cities';
 import {
   Building2,
@@ -51,6 +52,8 @@ import {
   X,
   Image as ImageIcon,
   Camera,
+  CheckCircle2,
+  AlertCircle,
   RotateCcw
 } from 'lucide-react-native';
 
@@ -82,15 +85,24 @@ export const VenuesScreen: React.FC = () => {
   const [description, setDescription] = useState('');
   const [photoUrl, setPhotoUrl] = useState('');
   const [queuedPhotos, setQueuedPhotos] = useState<QueuedMobilePhoto[]>([]);
+  const [modalPhotoProgress, setModalPhotoProgress] = useState(0);
+  const [modalPhotoLabel, setModalPhotoLabel] = useState('');
+  const [modalCancelPromptOpen, setModalCancelPromptOpen] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [venueSuccessMsg, setVenueSuccessMsg] = useState<string | null>(null);
 
   // Lightbox & Multi-Photo Google Drive Gallery state
   const [viewerImage, setViewerImage] = useState<{ url: string; title: string } | null>(null);
   const [galleryVenue, setGalleryVenue] = useState<Venue | null>(null);
   const [showPhotoTrash, setShowPhotoTrash] = useState(false);
   const [galleryUploading, setGalleryUploading] = useState(false);
+  const [galleryUploadProgress, setGalleryUploadProgress] = useState(0);
   const [galleryUploadMsg, setGalleryUploadMsg] = useState<string | null>(null);
+  const [galleryErrorMsg, setGalleryErrorMsg] = useState<string | null>(null);
+  const [galleryCancelPromptOpen, setGalleryCancelPromptOpen] = useState(false);
   const [viewerDrivePhoto, setViewerDrivePhoto] = useState<VenuePhoto | null>(null);
+  const modalUploadAbortRef = useRef<AbortController | null>(null);
+  const galleryUploadAbortRef = useRef<AbortController | null>(null);
 
   const { data: venues = [], isLoading } = useQuery({
     queryKey: ['mobile-venues'],
@@ -140,13 +152,22 @@ export const VenuesScreen: React.FC = () => {
         photo_url: photoUrl || null
       });
 
+      const oversized = queuedPhotos.find(
+        (p) => p.fileSize && p.fileSize > DRIVE_MAX_VENUE_PHOTO_BYTES
+      );
+      if (oversized) {
+        throw new Error(
+          `"${oversized.fileName}" exceeds the 2.5 MB maximum size limit for venue photos.`
+        );
+      }
+
       if (!isLiveSupabase) {
         await saveMobileCityName(validated.city);
         mobileStore.saveVenue({
           id: editingVenue?.id,
           ...validated
         });
-        return { success: true };
+        return { success: true, uploadedPhotos: 0 };
       }
 
       await saveMobileCityName(validated.city);
@@ -199,30 +220,83 @@ export const VenuesScreen: React.FC = () => {
         }
       }
 
+      let uploadedPhotos = 0;
+      let cancelled = false;
       if (targetVenueId && queuedPhotos.length > 0) {
-        for (const p of queuedPhotos) {
-          await uploadMobileUriToDrive<VenuePhoto>({
-            kind: 'VENUE_PHOTO',
-            uri: p.uri,
-            fileName: p.fileName,
-            mimeType: p.mimeType,
-            fileSizeBytes: p.fileSize,
-            venueId: targetVenueId,
-            width: p.width,
-            height: p.height
-          });
+        setModalPhotoProgress(0);
+        setModalCancelPromptOpen(false);
+        const controller = new AbortController();
+        modalUploadAbortRef.current = controller;
+        try {
+          for (let i = 0; i < queuedPhotos.length; i++) {
+            if (controller.signal.aborted) {
+              cancelled = true;
+              break;
+            }
+            const p = queuedPhotos[i];
+            setModalPhotoLabel(
+              `Uploading photo ${i + 1} of ${queuedPhotos.length} to Google Drive...`
+            );
+            await uploadMobileUriToDrive<VenuePhoto>({
+              kind: 'VENUE_PHOTO',
+              uri: p.uri,
+              fileName: p.fileName,
+              mimeType: p.mimeType,
+              fileSizeBytes: p.fileSize,
+              venueId: targetVenueId,
+              width: p.width,
+              height: p.height,
+              onProgress: (pct) => {
+                const overall = Math.round(((i + pct / 100) / queuedPhotos.length) * 100);
+                setModalPhotoProgress(overall);
+              },
+              signal: controller.signal
+            });
+            uploadedPhotos++;
+          }
+          setModalPhotoProgress(100);
+        } catch (uploadErr) {
+          if (isUploadCancelledError(uploadErr)) {
+            cancelled = true;
+          } else {
+            throw uploadErr;
+          }
+        } finally {
+          modalUploadAbortRef.current = null;
+          setModalCancelPromptOpen(false);
         }
       }
-      return { success: true };
+      return { success: true, uploadedPhotos, cancelled };
     },
-    onSuccess: () => {
+    onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['mobile-venues'] });
       queryClient.invalidateQueries({ queryKey: ['mobile-venue-photos'] });
       queryClient.invalidateQueries({ queryKey: ['mobile-cities'] });
       setQueuedPhotos([]);
+      setModalPhotoProgress(0);
+      setModalPhotoLabel('');
       closeModal();
+      const count = result?.uploadedPhotos || 0;
+      const msg = result?.cancelled
+        ? count > 0
+          ? `Venue saved with ${count} photo(s); remaining photo upload was cancelled.`
+          : 'Venue saved. Photo upload was cancelled.'
+        : count > 0
+        ? `Venue saved and ${count} ${count === 1 ? 'photo' : 'photos'} uploaded to Google Drive successfully.`
+        : editingVenue
+        ? 'Venue updated successfully.'
+        : 'Venue saved successfully.';
+      setVenueSuccessMsg(msg);
+      setTimeout(() => setVenueSuccessMsg(null), 5000);
+      if (result?.cancelled) {
+        Alert.alert('Upload Cancelled', msg);
+      } else if (count > 0) {
+        Alert.alert('Upload Complete', msg);
+      }
     },
     onError: (err: any) => {
+      setModalPhotoProgress(0);
+      setModalPhotoLabel('');
       setFormError(err.errors?.[0]?.message || err.message || 'Failed to save venue');
     }
   });
@@ -320,13 +394,21 @@ export const VenuesScreen: React.FC = () => {
 
     const oversized = picked.find((p) => p.fileSize && p.fileSize > DRIVE_MAX_VENUE_PHOTO_BYTES);
     if (oversized) {
-      Alert.alert('File Too Large', `"${oversized.fileName}" exceeds 10 MB photo limit.`);
+      const msg = `"${oversized.fileName}" exceeds the 2.5 MB maximum size limit for venue photos.`;
+      if (directVenue) {
+        setGalleryErrorMsg(msg);
+      } else {
+        setFormError(msg);
+      }
+      Alert.alert('File Too Large', msg);
       return;
     }
 
     if (directVenue) {
+      setGalleryErrorMsg(null);
       await uploadBatchToVenue(directVenue.id, picked);
     } else {
+      setFormError(null);
       setQueuedPhotos((prev) => [...prev, ...picked]);
     }
   };
@@ -354,18 +436,48 @@ export const VenuesScreen: React.FC = () => {
       height: a.height || null
     };
 
+    if (captured.fileSize && captured.fileSize > DRIVE_MAX_VENUE_PHOTO_BYTES) {
+      const msg = `"${captured.fileName}" exceeds the 2.5 MB maximum size limit for venue photos.`;
+      if (directVenue) {
+        setGalleryErrorMsg(msg);
+      } else {
+        setFormError(msg);
+      }
+      Alert.alert('File Too Large', msg);
+      return;
+    }
+
     if (directVenue) {
+      setGalleryErrorMsg(null);
       await uploadBatchToVenue(directVenue.id, [captured]);
     } else {
+      setFormError(null);
       setQueuedPhotos((prev) => [...prev, captured]);
     }
   };
 
   const uploadBatchToVenue = async (venueId: string, items: QueuedMobilePhoto[]) => {
+    const oversized = items.find((p) => p.fileSize && p.fileSize > DRIVE_MAX_VENUE_PHOTO_BYTES);
+    if (oversized) {
+      const msg = `"${oversized.fileName}" exceeds the 2.5 MB maximum size limit for venue photos.`;
+      setGalleryErrorMsg(msg);
+      Alert.alert('File Too Large', msg);
+      return;
+    }
+
+    setGalleryErrorMsg(null);
+    setGalleryUploadProgress(0);
+    setGalleryCancelPromptOpen(false);
     setGalleryUploading(true);
+    const controller = new AbortController();
+    galleryUploadAbortRef.current = controller;
+    let uploadedCount = 0;
     try {
       for (let i = 0; i < items.length; i++) {
-        setGalleryUploadMsg(`Uploading ${i + 1} of ${items.length} to Google Drive...`);
+        if (controller.signal.aborted) {
+          throw new Error('Upload was cancelled.');
+        }
+        setGalleryUploadMsg(`Uploading photo ${i + 1} of ${items.length} to Google Drive...`);
         await uploadMobileUriToDrive<VenuePhoto>({
           kind: 'VENUE_PHOTO',
           uri: items[i].uri,
@@ -374,16 +486,42 @@ export const VenuesScreen: React.FC = () => {
           fileSizeBytes: items[i].fileSize,
           venueId,
           width: items[i].width,
-          height: items[i].height
+          height: items[i].height,
+          onProgress: (pct) => {
+            const overall = Math.round(((i + pct / 100) / items.length) * 100);
+            setGalleryUploadProgress(overall);
+          },
+          signal: controller.signal
         });
+        uploadedCount++;
       }
+      setGalleryUploadProgress(100);
       await queryClient.invalidateQueries({ queryKey: ['mobile-venue-photos'] });
       await queryClient.invalidateQueries({ queryKey: ['mobile-venues'] });
-      setGalleryUploadMsg(`Uploaded ${items.length} ${items.length === 1 ? 'photo' : 'photos'} cleanly.`);
-      setTimeout(() => setGalleryUploadMsg(null), 3000);
+      const successText = `Successfully uploaded ${items.length} ${items.length === 1 ? 'photo' : 'photos'} to Google Drive.`;
+      setGalleryUploadMsg(successText);
+      setTimeout(() => setGalleryUploadMsg(null), 5000);
+      Alert.alert('Upload Complete', successText);
     } catch (err: unknown) {
-      Alert.alert('Upload Failed', err instanceof Error ? err.message : 'Could not upload photos.');
+      if (uploadedCount > 0) {
+        await queryClient.invalidateQueries({ queryKey: ['mobile-venue-photos'] });
+        await queryClient.invalidateQueries({ queryKey: ['mobile-venues'] });
+      }
+      setGalleryUploadMsg(null);
+      if (isUploadCancelledError(err)) {
+        const cancelMsg =
+          uploadedCount > 0
+            ? `Upload cancelled (${uploadedCount} photo(s) uploaded before cancellation).`
+            : 'Upload was cancelled.';
+        setGalleryErrorMsg(cancelMsg);
+      } else {
+        const errMsg = err instanceof Error ? err.message : 'Could not upload photos.';
+        setGalleryErrorMsg(errMsg);
+        Alert.alert('Upload Failed', errMsg);
+      }
     } finally {
+      galleryUploadAbortRef.current = null;
+      setGalleryCancelPromptOpen(false);
       setGalleryUploading(false);
     }
   };
@@ -420,6 +558,16 @@ export const VenuesScreen: React.FC = () => {
           <Text style={styles.addButtonText}>Add Venue</Text>
         </TouchableOpacity>
       </View>
+
+      {venueSuccessMsg ? (
+        <View style={styles.venueSuccessBanner}>
+          <CheckCircle2 size={15} color="#047857" />
+          <Text style={styles.galleryBannerText}>{venueSuccessMsg}</Text>
+          <TouchableOpacity onPress={() => setVenueSuccessMsg(null)}>
+            <X size={14} color="#047857" />
+          </TouchableOpacity>
+        </View>
+      ) : null}
 
       {/* Search Input */}
       <View style={styles.searchBox}>
@@ -470,6 +618,7 @@ export const VenuesScreen: React.FC = () => {
                 onPress={() => {
                   setShowPhotoTrash(false);
                   setGalleryUploadMsg(null);
+                  setGalleryErrorMsg(null);
                   setGalleryVenue(item);
                 }}
                 style={styles.driveCoverWrapper}
@@ -587,6 +736,7 @@ export const VenuesScreen: React.FC = () => {
                 onPress={() => {
                   setShowPhotoTrash(false);
                   setGalleryUploadMsg(null);
+                  setGalleryErrorMsg(null);
                   setGalleryVenue(item);
                 }}
                 activeOpacity={0.75}
@@ -634,14 +784,29 @@ export const VenuesScreen: React.FC = () => {
       )}
 
       {/* Add / Edit Venue Modal */}
-      <Modal visible={isModalOpen} transparent animationType="slide" onRequestClose={closeModal}>
+      <Modal
+        visible={isModalOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (saveMutation.isPending && queuedPhotos.length > 0) {
+            setModalCancelPromptOpen(true);
+          } else if (!saveMutation.isPending) {
+            closeModal();
+          }
+        }}
+      >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalContainer}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
                 {editingVenue ? 'Edit Venue' : 'Add New Venue'}
               </Text>
-              <TouchableOpacity onPress={closeModal}>
+              <TouchableOpacity
+                onPress={closeModal}
+                disabled={saveMutation.isPending}
+                style={saveMutation.isPending ? { opacity: 0.4 } : undefined}
+              >
                 <X size={20} color={colors.textPrimary} />
               </TouchableOpacity>
             </View>
@@ -754,17 +919,19 @@ export const VenuesScreen: React.FC = () => {
               </View>
 
               <View style={styles.formField}>
-                <Text style={styles.fieldLabel}>Venue Photos (Google Drive · Custom Aspect Ratios)</Text>
+                <Text style={styles.fieldLabel}>Venue Photos (Google Drive · Max 2.5 MB each)</Text>
                 <View style={{ flexDirection: 'row', gap: 8 }}>
                   <TouchableOpacity
-                    style={styles.photoPickBtn}
+                    style={[styles.photoPickBtn, saveMutation.isPending && { opacity: 0.5 }]}
+                    disabled={saveMutation.isPending}
                     onPress={() => captureVenuePhotoWithCamera(null)}
                   >
                     <Camera size={15} color={colors.primary} />
                     <Text style={styles.photoPickBtnText}>Camera</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={styles.photoPickBtn}
+                    style={[styles.photoPickBtn, saveMutation.isPending && { opacity: 0.5 }]}
+                    disabled={saveMutation.isPending}
                     onPress={() => pickVenueImagesFromGallery(null)}
                   >
                     <ImageIcon size={15} color="#2563EB" />
@@ -778,13 +945,15 @@ export const VenuesScreen: React.FC = () => {
                         <Text style={styles.queuedPhotoText} numberOfLines={1}>
                           {qp.fileName}
                         </Text>
-                        <TouchableOpacity
-                          onPress={() =>
-                            setQueuedPhotos((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                        >
-                          <X size={14} color={colors.primary} />
-                        </TouchableOpacity>
+                        {!saveMutation.isPending ? (
+                          <TouchableOpacity
+                            onPress={() =>
+                              setQueuedPhotos((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                          >
+                            <X size={14} color={colors.primary} />
+                          </TouchableOpacity>
+                        ) : null}
                       </View>
                     ))}
                   </View>
@@ -804,7 +973,11 @@ export const VenuesScreen: React.FC = () => {
             </ScrollView>
 
             <View style={styles.modalFooter}>
-              <TouchableOpacity style={styles.cancelBtn} onPress={closeModal}>
+              <TouchableOpacity
+                style={[styles.cancelBtn, saveMutation.isPending && { opacity: 0.5 }]}
+                onPress={closeModal}
+                disabled={saveMutation.isPending}
+              >
                 <Text style={styles.cancelBtnText}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity
@@ -818,6 +991,16 @@ export const VenuesScreen: React.FC = () => {
               </TouchableOpacity>
             </View>
           </View>
+
+          {saveMutation.isPending && queuedPhotos.length > 0 ? (
+            <CircularUploadProgress
+              progress={modalPhotoProgress}
+              label={modalPhotoLabel || 'Uploading venue photos to Google Drive...'}
+              cancelPromptOpen={modalCancelPromptOpen}
+              onCancelPromptChange={setModalCancelPromptOpen}
+              onConfirmCancel={() => modalUploadAbortRef.current?.abort()}
+            />
+          ) : null}
         </View>
       </Modal>
       {/* Multi-Photo Google Drive Gallery Modal (Custom Aspect Ratios) */}
@@ -831,7 +1014,13 @@ export const VenuesScreen: React.FC = () => {
           <Modal
             visible={Boolean(galleryVenue)}
             animationType="slide"
-            onRequestClose={() => setGalleryVenue(null)}
+            onRequestClose={() => {
+              if (galleryUploading) {
+                setGalleryCancelPromptOpen(true);
+              } else {
+                setGalleryVenue(null);
+              }
+            }}
           >
             <View style={{ flex: 1, backgroundColor: colors.surfaceSubtle }}>
               <View style={styles.headerRow}>
@@ -840,7 +1029,7 @@ export const VenuesScreen: React.FC = () => {
                     {galleryVenue.name}
                   </Text>
                   <Text style={styles.screenSubtitle}>
-                    Google Drive → Venues / {galleryVenue.name}
+                    Google Drive → Venues / {galleryVenue.name} (Max 2.5 MB each)
                   </Text>
                 </View>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -863,7 +1052,11 @@ export const VenuesScreen: React.FC = () => {
                       </Text>
                     </TouchableOpacity>
                   )}
-                  <TouchableOpacity onPress={() => setGalleryVenue(null)} style={{ padding: 4 }}>
+                  <TouchableOpacity
+                    onPress={() => setGalleryVenue(null)}
+                    disabled={galleryUploading}
+                    style={[{ padding: 4 }, galleryUploading && { opacity: 0.4 }]}
+                  >
                     <X size={22} color={colors.textPrimary} />
                   </TouchableOpacity>
                 </View>
@@ -890,9 +1083,19 @@ export const VenuesScreen: React.FC = () => {
                 </View>
               )}
 
-              {galleryUploadMsg ? (
+              {galleryErrorMsg ? (
+                <View style={styles.galleryErrorBanner}>
+                  <AlertCircle size={15} color={colors.primary} />
+                  <Text style={[styles.errorText, { flex: 1 }]}>{galleryErrorMsg}</Text>
+                  <TouchableOpacity onPress={() => setGalleryErrorMsg(null)}>
+                    <X size={14} color={colors.primary} />
+                  </TouchableOpacity>
+                </View>
+              ) : null}
+
+              {!galleryUploading && galleryUploadMsg ? (
                 <View style={styles.galleryBanner}>
-                  {galleryUploading ? <ActivityIndicator size="small" color={colors.primary} /> : null}
+                  <CheckCircle2 size={15} color="#047857" />
                   <Text style={styles.galleryBannerText}>{galleryUploadMsg}</Text>
                 </View>
               ) : null}
@@ -1031,6 +1234,15 @@ export const VenuesScreen: React.FC = () => {
                     </View>
                   </View>
                 </Modal>
+              ) : null}
+              {galleryUploading ? (
+                <CircularUploadProgress
+                  progress={galleryUploadProgress}
+                  label={galleryUploadMsg || 'Uploading photos to Google Drive...'}
+                  cancelPromptOpen={galleryCancelPromptOpen}
+                  onCancelPromptChange={setGalleryCancelPromptOpen}
+                  onConfirmCancel={() => galleryUploadAbortRef.current?.abort()}
+                />
               ) : null}
             </View>
           </Modal>
@@ -1466,9 +1678,34 @@ const styles = StyleSheet.create({
     borderColor: '#A7F3D0'
   },
   galleryBannerText: {
+    flex: 1,
     fontSize: 12,
     fontWeight: '700',
     color: '#065F46'
+  },
+  venueSuccessBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 16,
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 6,
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#A7F3D0'
+  },
+  galleryErrorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 14,
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 6,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA'
   },
   emptyGalleryBox: {
     backgroundColor: '#FFFFFF',

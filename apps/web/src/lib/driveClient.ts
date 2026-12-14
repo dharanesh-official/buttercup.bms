@@ -1,4 +1,6 @@
 import {
+  DRIVE_MAX_INVOICE_BYTES,
+  DRIVE_MAX_VENUE_PHOTO_BYTES,
   DRIVE_UPLOAD_CHUNK_BYTES,
   DriveUploadKind,
   InvoiceRecord,
@@ -54,6 +56,45 @@ export async function getImageNaturalDimensions(
   });
 }
 
+export class UploadCancelledError extends Error {
+  constructor(message: string = 'Upload was cancelled.') {
+    super(message);
+    this.name = 'UploadCancelledError';
+  }
+}
+
+export function isUploadCancelledError(err: unknown): boolean {
+  if (err instanceof UploadCancelledError) return true;
+  if (err && typeof err === 'object' && 'name' in err && (err as { name?: string }).name === 'AbortError') {
+    return true;
+  }
+  return false;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new UploadCancelledError();
+  }
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new UploadCancelledError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new UploadCancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function fetchWithChunkRetry(
   url: string,
   init: RequestInit,
@@ -61,17 +102,21 @@ async function fetchWithChunkRetry(
 ): Promise<Response> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    throwIfAborted(init.signal ?? undefined);
     try {
       const resp = await fetch(url, init);
       if (resp.status >= 500 && attempt < retries) {
-        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        await sleepWithAbort(400 * (attempt + 1), init.signal ?? undefined);
         continue;
       }
       return resp;
     } catch (err) {
+      if (isUploadCancelledError(err) || init.signal?.aborted) {
+        throw new UploadCancelledError();
+      }
       lastErr = err;
       if (attempt >= retries) throw err;
-      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      await sleepWithAbort(400 * (attempt + 1), init.signal ?? undefined);
     }
   }
   throw lastErr || new Error('Network connection interrupted during upload.');
@@ -85,7 +130,9 @@ export async function uploadFileToDrive<T = VenuePhoto | InvoiceRecord>(params: 
   invoiceDate?: string;
   notes?: string | null;
   onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
 }): Promise<T> {
+  throwIfAborted(params.signal);
   const accessToken = await getAuthAccessToken();
   const apiBase = getWebApiBaseUrl();
   const idempotencyKey =
@@ -99,6 +146,13 @@ export async function uploadFileToDrive<T = VenuePhoto | InvoiceRecord>(params: 
       : { width: null, height: null };
 
   const totalBytes = params.file.size;
+  const maxBytes =
+    params.kind === 'VENUE_PHOTO' ? DRIVE_MAX_VENUE_PHOTO_BYTES : DRIVE_MAX_INVOICE_BYTES;
+  if (totalBytes > maxBytes) {
+    throw new Error(
+      `File "${params.file.name}" exceeds the 2.5 MB maximum size limit.`
+    );
+  }
   const firstChunkEnd = Math.min(DRIVE_UPLOAD_CHUNK_BYTES, totalBytes);
   const firstSlice = params.file.slice(0, firstChunkEnd);
   const firstBuffer = await firstSlice.arrayBuffer();
@@ -126,7 +180,8 @@ export async function uploadFileToDrive<T = VenuePhoto | InvoiceRecord>(params: 
       'Content-Type': 'application/octet-stream',
       'X-Upload-Meta': encodeBase64Utf8(JSON.stringify(metaPayload))
     },
-    body: firstBuffer
+    body: firstBuffer,
+    signal: params.signal
   });
 
   const initJson = await initResp.json().catch(() => ({}));
@@ -143,6 +198,7 @@ export async function uploadFileToDrive<T = VenuePhoto | InvoiceRecord>(params: 
   let nextOffset = Number(initJson.nextOffset || firstChunkEnd);
 
   while (nextOffset < totalBytes) {
+    throwIfAborted(params.signal);
     const chunkEnd = Math.min(nextOffset + DRIVE_UPLOAD_CHUNK_BYTES, totalBytes);
     const sliceBuf = await params.file.slice(nextOffset, chunkEnd).arrayBuffer();
 
@@ -154,7 +210,8 @@ export async function uploadFileToDrive<T = VenuePhoto | InvoiceRecord>(params: 
         'X-Upload-Session': sessionToken,
         'X-Chunk-Offset': String(nextOffset)
       },
-      body: sliceBuf
+      body: sliceBuf,
+      signal: params.signal
     });
 
     const chunkJson = await chunkResp.json().catch(() => ({}));

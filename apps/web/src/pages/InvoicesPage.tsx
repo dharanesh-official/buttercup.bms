@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { supabase, isLiveSupabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
@@ -11,10 +11,15 @@ import {
 } from '@buttercup/shared';
 import {
   getSignedDriveUrl,
+  isUploadCancelledError,
   manageDriveRecord,
   uploadFileToDrive
 } from '../lib/driveClient';
 import { SecureDriveImage } from '../components/SecureDriveImage';
+import {
+  CircularUploadProgress,
+  useUploadBeforeUnload
+} from '../components/CircularUploadProgress';
 import {
   Receipt,
   Plus,
@@ -27,6 +32,7 @@ import {
   RotateCcw,
   X,
   AlertCircle,
+  CheckCircle2,
   Upload,
   FileText,
   ShieldAlert,
@@ -58,6 +64,9 @@ export const InvoicesPage: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+
+  useUploadBeforeUnload(isSubmitting && !editingInvoice);
 
   // Preview Modal
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
@@ -182,28 +191,37 @@ export const InvoicesPage: React.FC = () => {
           return;
         }
         if (selectedFile.size > DRIVE_MAX_INVOICE_BYTES) {
-          setFormError('Invoice file exceeds maximum limit of 15 MB.');
+          setFormError(`"${selectedFile.name}" exceeds the 2.5 MB maximum size limit for invoices.`);
           setIsSubmitting(false);
           return;
         }
+        setUploadProgress(0);
+        const controller = new AbortController();
+        uploadAbortRef.current = controller;
         await uploadFileToDrive<InvoiceRecord>({
           kind: 'INVOICE',
           file: selectedFile,
           title: title.trim(),
           invoiceDate,
           notes: notes.trim() || null,
-          onProgress: setUploadProgress
+          onProgress: setUploadProgress,
+          signal: controller.signal
         });
         const year = getInvoiceYearFromDate(invoiceDate);
-        setActionMessage(`Invoice uploaded to Google Drive (${getInvoiceYearFolderName(year)}).`);
+        setActionMessage(`Invoice uploaded successfully to Google Drive (${getInvoiceYearFolderName(year)}).`);
       }
 
       await queryClient.invalidateQueries({ queryKey: ['invoices-list'] });
       setIsUploadModalOpen(false);
-      setTimeout(() => setActionMessage(null), 3500);
+      setTimeout(() => setActionMessage(null), 5000);
     } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : 'Failed to save invoice.');
+      if (isUploadCancelledError(err)) {
+        setFormError('Upload was cancelled.');
+      } else {
+        setFormError(err instanceof Error ? err.message : 'Failed to save invoice.');
+      }
     } finally {
+      uploadAbortRef.current = null;
       setIsSubmitting(false);
     }
   };
@@ -311,8 +329,11 @@ export const InvoicesPage: React.FC = () => {
       </div>
 
       {actionMessage && (
-        <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium rounded-sm flex items-center justify-between">
-          <span>{actionMessage}</span>
+        <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium rounded-sm flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span>{actionMessage}</span>
+          </div>
           <button type="button" onClick={() => setActionMessage(null)}>
             <X className="w-3.5 h-3.5" />
           </button>
@@ -505,7 +526,8 @@ export const InvoicesPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setIsUploadModalOpen(false)}
-                className="text-gray-400 hover:text-black"
+                disabled={isSubmitting}
+                className="text-gray-400 hover:text-black disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -568,7 +590,7 @@ export const InvoicesPage: React.FC = () => {
               {!editingInvoice && (
                 <div>
                   <label className="block text-xs font-medium text-[#222222] mb-1">
-                    Select Invoice File * (PDF, JPG, PNG, WebP, DOCX, XLSX · Max 15 MB)
+                    Select Invoice File * (PDF, JPG, PNG, WebP, DOCX, XLSX · Max 2.5 MB)
                   </label>
                   <label className="flex items-center justify-center gap-2 border border-dashed border-[#D1D5DB] hover:border-[#C62828] rounded-sm p-3 cursor-pointer bg-[#F9FAFB] text-xs text-[#4B5563]">
                     <Upload className="w-4 h-4 text-[#C62828]" />
@@ -580,8 +602,18 @@ export const InvoicesPage: React.FC = () => {
                     <input
                       type="file"
                       accept=".pdf,.jpg,.jpeg,.png,.webp,.docx,.xlsx"
+                      disabled={isSubmitting}
                       onChange={(e) => {
-                        setSelectedFile(e.target.files?.[0] || null);
+                        const file = e.target.files?.[0] || null;
+                        if (file && file.size > DRIVE_MAX_INVOICE_BYTES) {
+                          setSelectedFile(null);
+                          e.target.value = '';
+                          setFormError(
+                            `"${file.name}" exceeds the 2.5 MB maximum size limit for invoices.`
+                          );
+                          return;
+                        }
+                        setSelectedFile(file);
                         setFormError(null);
                       }}
                       className="hidden"
@@ -591,18 +623,11 @@ export const InvoicesPage: React.FC = () => {
               )}
 
               {isSubmitting && !editingInvoice && (
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[11px] font-medium text-[#4B5563]">
-                    <span>Uploading securely to Google Drive...</span>
-                    <span>{uploadProgress}%</span>
-                  </div>
-                  <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-[#C62828] transition-all duration-200"
-                      style={{ width: `${uploadProgress}%` }}
-                    />
-                  </div>
-                </div>
+                <CircularUploadProgress
+                  progress={uploadProgress}
+                  label="Uploading invoice securely to Google Drive..."
+                  onConfirmCancel={() => uploadAbortRef.current?.abort()}
+                />
               )}
 
               <div className="flex justify-end gap-2 pt-2 border-t border-[#E5E7EB]">

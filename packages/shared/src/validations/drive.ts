@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { DriveUploadKind } from '../types';
 
-export const DRIVE_MAX_VENUE_PHOTO_BYTES = 10 * 1024 * 1024; // 10 MB
-export const DRIVE_MAX_INVOICE_BYTES = 15 * 1024 * 1024; // 15 MB
+export const DRIVE_MAX_VENUE_PHOTO_BYTES = 2.5 * 1024 * 1024; // 2.5 MB
+export const DRIVE_MAX_INVOICE_BYTES = 2.5 * 1024 * 1024; // 2.5 MB
 export const DRIVE_UPLOAD_CHUNK_BYTES = 6 * 256 * 1024; // Exact 1.5 MiB (6 x 256 KiB aligned for Drive resumable upload; ~2.1 MB base64 safely under Vercel 4.5 MB limit)
 
 export const ALLOWED_VENUE_PHOTO_MIMES = [
@@ -222,7 +222,7 @@ export function validateUploadFileSpec(params: {
 }): { ok: true; detectedMime: string; safeFileName: string } | { ok: false; error: string } {
   const { kind, fileName, claimedMime, sizeBytes, headerBytes } = params;
   const maxBytes = kind === 'VENUE_PHOTO' ? DRIVE_MAX_VENUE_PHOTO_BYTES : DRIVE_MAX_INVOICE_BYTES;
-  const maxLabel = kind === 'VENUE_PHOTO' ? '10 MB' : '15 MB';
+  const maxLabel = '2.5 MB';
 
   if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
     return { ok: false, error: 'Uploaded file is empty or unreadable.' };
