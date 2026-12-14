@@ -53,8 +53,7 @@ import {
   Image as ImageIcon,
   Camera,
   CheckCircle2,
-  AlertCircle,
-  RotateCcw
+  AlertCircle
 } from 'lucide-react-native';
 
 interface QueuedMobilePhoto {
@@ -94,7 +93,6 @@ export const VenuesScreen: React.FC = () => {
   // Lightbox & Multi-Photo Google Drive Gallery state
   const [viewerImage, setViewerImage] = useState<{ url: string; title: string } | null>(null);
   const [galleryVenue, setGalleryVenue] = useState<Venue | null>(null);
-  const [showPhotoTrash, setShowPhotoTrash] = useState(false);
   const [galleryUploading, setGalleryUploading] = useState(false);
   const [galleryUploadProgress, setGalleryUploadProgress] = useState(0);
   const [galleryUploadMsg, setGalleryUploadMsg] = useState<string | null>(null);
@@ -616,7 +614,6 @@ export const VenuesScreen: React.FC = () => {
               <TouchableOpacity
                 activeOpacity={0.9}
                 onPress={() => {
-                  setShowPhotoTrash(false);
                   setGalleryUploadMsg(null);
                   setGalleryErrorMsg(null);
                   setGalleryVenue(item);
@@ -734,7 +731,6 @@ export const VenuesScreen: React.FC = () => {
               <TouchableOpacity
                 style={styles.driveGalleryBarBtn}
                 onPress={() => {
-                  setShowPhotoTrash(false);
                   setGalleryUploadMsg(null);
                   setGalleryErrorMsg(null);
                   setGalleryVenue(item);
@@ -1005,10 +1001,9 @@ export const VenuesScreen: React.FC = () => {
       </Modal>
       {/* Multi-Photo Google Drive Gallery Modal (Custom Aspect Ratios) */}
       {galleryVenue && (() => {
-        const allForVenue = venuePhotos.filter((p) => p.venue_id === galleryVenue.id);
-        const activeList = allForVenue.filter((p) => !p.deleted_at);
-        const trashedList = allForVenue.filter((p) => Boolean(p.deleted_at));
-        const shownList = showPhotoTrash ? trashedList : activeList;
+        const shownList = venuePhotos.filter(
+          (p) => p.venue_id === galleryVenue.id && !p.deleted_at
+        );
 
         return (
           <Modal
@@ -1033,25 +1028,6 @@ export const VenuesScreen: React.FC = () => {
                   </Text>
                 </View>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                  {isAdmin && (
-                    <TouchableOpacity
-                      style={[
-                        styles.trashPillBtn,
-                        showPhotoTrash && { backgroundColor: '#222222', borderColor: '#222222' }
-                      ]}
-                      onPress={() => setShowPhotoTrash(!showPhotoTrash)}
-                    >
-                      <Trash2 size={13} color={showPhotoTrash ? '#FFFFFF' : colors.textSecondary} />
-                      <Text
-                        style={[
-                          styles.trashPillText,
-                          showPhotoTrash && { color: '#FFFFFF' }
-                        ]}
-                      >
-                        Trash ({trashedList.length})
-                      </Text>
-                    </TouchableOpacity>
-                  )}
                   <TouchableOpacity
                     onPress={() => setGalleryVenue(null)}
                     disabled={galleryUploading}
@@ -1062,26 +1038,24 @@ export const VenuesScreen: React.FC = () => {
                 </View>
               </View>
 
-              {!showPhotoTrash && (
-                <View style={styles.galleryUploadBar}>
-                  <TouchableOpacity
-                    style={[styles.photoPickBtn, galleryUploading && { opacity: 0.6 }]}
-                    disabled={galleryUploading}
-                    onPress={() => captureVenuePhotoWithCamera(galleryVenue)}
-                  >
-                    <Camera size={16} color={colors.primary} />
-                    <Text style={styles.photoPickBtnText}>Take Photo</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.photoPickBtn, galleryUploading && { opacity: 0.6 }]}
-                    disabled={galleryUploading}
-                    onPress={() => pickVenueImagesFromGallery(galleryVenue)}
-                  >
-                    <ImageIcon size={16} color="#2563EB" />
-                    <Text style={styles.photoPickBtnText}>Choose Multiple</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
+              <View style={styles.galleryUploadBar}>
+                <TouchableOpacity
+                  style={[styles.photoPickBtn, galleryUploading && { opacity: 0.6 }]}
+                  disabled={galleryUploading}
+                  onPress={() => captureVenuePhotoWithCamera(galleryVenue)}
+                >
+                  <Camera size={16} color={colors.primary} />
+                  <Text style={styles.photoPickBtnText}>Take Photo</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.photoPickBtn, galleryUploading && { opacity: 0.6 }]}
+                  disabled={galleryUploading}
+                  onPress={() => pickVenueImagesFromGallery(galleryVenue)}
+                >
+                  <ImageIcon size={16} color="#2563EB" />
+                  <Text style={styles.photoPickBtnText}>Choose Multiple</Text>
+                </TouchableOpacity>
+              </View>
 
               {galleryErrorMsg ? (
                 <View style={styles.galleryErrorBanner}>
@@ -1105,9 +1079,7 @@ export const VenuesScreen: React.FC = () => {
                   <View style={styles.emptyGalleryBox}>
                     <ImageIcon size={30} color={colors.textMuted} />
                     <Text style={{ fontSize: 12, color: colors.textSecondary, textAlign: 'center' }}>
-                      {showPhotoTrash
-                        ? 'Trash is empty.'
-                        : 'No photos uploaded yet. Tap "Take Photo" or "Choose Multiple" above.'}
+                      No photos uploaded yet. Tap "Take Photo" or "Choose Multiple" above.
                     </Text>
                   </View>
                 ) : (
@@ -1132,71 +1104,43 @@ export const VenuesScreen: React.FC = () => {
                             {photo.width && photo.height ? `${photo.width}×${photo.height} · ` : ''}
                             {photo.original_name || photo.file_name}
                           </Text>
-                          {isAdmin && !showPhotoTrash ? (
+                          {isAdmin ? (
                             <TouchableOpacity
                               onPress={() =>
-                                Alert.alert('Move to Trash', 'Move this photo to Trash?', [
-                                  { text: 'Cancel', style: 'cancel' },
-                                  {
-                                    text: 'Move to Trash',
-                                    style: 'destructive',
-                                    onPress: async () => {
-                                      await manageMobileDriveRecord({
-                                        action: 'soft-delete',
-                                        kind: 'VENUE_PHOTO',
-                                        id: photo.id
-                                      });
-                                      await queryClient.invalidateQueries({
-                                        queryKey: ['mobile-venue-photos']
-                                      });
+                                Alert.alert(
+                                  'Delete Photo Permanently',
+                                  'Are you sure you want to permanently delete this photo from Google Drive and the database? This cannot be undone.',
+                                  [
+                                    { text: 'Cancel', style: 'cancel' },
+                                    {
+                                      text: 'Delete Permanently',
+                                      style: 'destructive',
+                                      onPress: async () => {
+                                        try {
+                                          await manageMobileDriveRecord({
+                                            action: 'delete-forever',
+                                            kind: 'VENUE_PHOTO',
+                                            id: photo.id
+                                          });
+                                          await queryClient.invalidateQueries({
+                                            queryKey: ['mobile-venue-photos']
+                                          });
+                                        } catch (err: unknown) {
+                                          Alert.alert(
+                                            'Error',
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Failed to permanently delete photo.'
+                                          );
+                                        }
+                                      }
                                     }
-                                  }
-                                ])
+                                  ]
+                                )
                               }
                             >
                               <Trash2 size={15} color={colors.primary} />
                             </TouchableOpacity>
-                          ) : null}
-                          {isAdmin && showPhotoTrash ? (
-                            <View style={{ flexDirection: 'row', gap: 10 }}>
-                              <TouchableOpacity
-                                onPress={async () => {
-                                  await manageMobileDriveRecord({
-                                    action: 'restore',
-                                    kind: 'VENUE_PHOTO',
-                                    id: photo.id
-                                  });
-                                  await queryClient.invalidateQueries({
-                                    queryKey: ['mobile-venue-photos']
-                                  });
-                                }}
-                              >
-                                <RotateCcw size={15} color="#047857" />
-                              </TouchableOpacity>
-                              <TouchableOpacity
-                                onPress={() =>
-                                  Alert.alert('Delete Forever', 'Permanently delete this photo?', [
-                                    { text: 'Cancel', style: 'cancel' },
-                                    {
-                                      text: 'Delete Forever',
-                                      style: 'destructive',
-                                      onPress: async () => {
-                                        await manageMobileDriveRecord({
-                                          action: 'delete-forever',
-                                          kind: 'VENUE_PHOTO',
-                                          id: photo.id
-                                        });
-                                        await queryClient.invalidateQueries({
-                                          queryKey: ['mobile-venue-photos']
-                                        });
-                                      }
-                                    }
-                                  ])
-                                }
-                              >
-                                <Trash2 size={15} color={colors.primary} />
-                              </TouchableOpacity>
-                            </View>
                           ) : null}
                         </View>
                       </View>
@@ -1640,22 +1584,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: colors.textPrimary,
     marginRight: 8
-  },
-  trashPillBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 5,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: '#F9FAFB'
-  },
-  trashPillText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: colors.textSecondary
   },
   galleryUploadBar: {
     flexDirection: 'row',

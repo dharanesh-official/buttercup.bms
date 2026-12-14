@@ -29,7 +29,6 @@ import {
   Eye,
   Edit2,
   Trash2,
-  RotateCcw,
   X,
   AlertCircle,
   CheckCircle2,
@@ -51,7 +50,6 @@ export const InvoicesPage: React.FC = () => {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedYear, setSelectedYear] = useState<string>('ALL');
-  const [viewTrash, setViewTrash] = useState(false);
 
   // Upload / Edit Modal
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
@@ -68,11 +66,13 @@ export const InvoicesPage: React.FC = () => {
 
   useUploadBeforeUnload(isSubmitting && !editingInvoice);
 
-  // Preview Modal
+  // Preview & Dual Delete Confirmation Modal
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
   const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [deleteForeverTarget, setDeleteForeverTarget] = useState<InvoiceRecord | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<InvoiceRecord | null>(null);
+  const [deleteConfirmStep, setDeleteConfirmStep] = useState<1 | 2>(1);
+  const [isDeletingInvoice, setIsDeletingInvoice] = useState(false);
 
   const { data: invoices = [], isLoading, error: queryError } = useQuery({
     queryKey: ['invoices-list'],
@@ -108,15 +108,10 @@ export const InvoicesPage: React.FC = () => {
     () => invoices.filter((i) => !i.deleted_at),
     [invoices]
   );
-  const trashedInvoices = useMemo(
-    () => invoices.filter((i) => Boolean(i.deleted_at)),
-    [invoices]
-  );
 
   const visibleInvoices = useMemo(() => {
-    const pool = viewTrash ? trashedInvoices : activeInvoices;
     const q = searchTerm.toLowerCase();
-    return pool.filter((inv) => {
+    return activeInvoices.filter((inv) => {
       if (selectedYear !== 'ALL' && String(inv.invoice_year) !== selectedYear) {
         return false;
       }
@@ -128,7 +123,7 @@ export const InvoicesPage: React.FC = () => {
         (inv.notes || '').toLowerCase().includes(q)
       );
     });
-  }, [viewTrash, activeInvoices, trashedInvoices, searchTerm, selectedYear]);
+  }, [activeInvoices, searchTerm, selectedYear]);
 
   if (!isAdmin) {
     return (
@@ -249,42 +244,30 @@ export const InvoicesPage: React.FC = () => {
     }
   };
 
-  const handleSoftDelete = async (inv: InvoiceRecord) => {
-    try {
-      await manageDriveRecord({ action: 'soft-delete', kind: 'INVOICE', id: inv.id });
-      await queryClient.invalidateQueries({ queryKey: ['invoices-list'] });
-      setActionMessage(`"${inv.title}" moved to Trash (recoverable).`);
-      setTimeout(() => setActionMessage(null), 3500);
-    } catch (err: unknown) {
-      setActionMessage(err instanceof Error ? err.message : 'Failed to move invoice to Trash.');
-    }
+  const openDeleteConfirmation = (inv: InvoiceRecord) => {
+    setDeleteTarget(inv);
+    setDeleteConfirmStep(1);
   };
 
-  const handleRestore = async (inv: InvoiceRecord) => {
-    try {
-      await manageDriveRecord({ action: 'restore', kind: 'INVOICE', id: inv.id });
-      await queryClient.invalidateQueries({ queryKey: ['invoices-list'] });
-      setActionMessage(`"${inv.title}" restored cleanly.`);
-      setTimeout(() => setActionMessage(null), 3500);
-    } catch (err: unknown) {
-      setActionMessage(err instanceof Error ? err.message : 'Failed to restore invoice.');
-    }
-  };
-
-  const handleDeleteForever = async () => {
-    if (!deleteForeverTarget) return;
+  const handleConfirmDeleteInvoice = async () => {
+    if (!deleteTarget) return;
+    setIsDeletingInvoice(true);
     try {
       await manageDriveRecord({
         action: 'delete-forever',
         kind: 'INVOICE',
-        id: deleteForeverTarget.id
+        id: deleteTarget.id
       });
       await queryClient.invalidateQueries({ queryKey: ['invoices-list'] });
-      setDeleteForeverTarget(null);
-      setActionMessage('Invoice permanently deleted.');
-      setTimeout(() => setActionMessage(null), 3500);
+      const deletedTitle = deleteTarget.title;
+      setDeleteTarget(null);
+      setDeleteConfirmStep(1);
+      setActionMessage(`Invoice "${deletedTitle}" permanently deleted.`);
+      setTimeout(() => setActionMessage(null), 5000);
     } catch (err: unknown) {
       setActionMessage(err instanceof Error ? err.message : 'Failed to permanently delete invoice.');
+    } finally {
+      setIsDeletingInvoice(false);
     }
   };
 
@@ -305,18 +288,6 @@ export const InvoicesPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setViewTrash(!viewTrash)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-sm border transition-colors ${
-              viewTrash
-                ? 'bg-[#222222] text-white border-[#222222]'
-                : 'bg-white text-[#4B5563] border-[#E5E7EB] hover:bg-gray-50'
-            }`}
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Trash ({trashedInvoices.length})</span>
-          </button>
           <button
             type="button"
             onClick={openUploadModal}
@@ -409,8 +380,6 @@ export const InvoicesPage: React.FC = () => {
                 <td colSpan={6} className="py-10 text-center text-[#6B7280]">
                   {isLoading
                     ? 'Loading invoices...'
-                    : viewTrash
-                    ? 'Trash is empty. Deleted invoices remain recoverable until manually purged.'
                     : 'No invoices found. Click "Upload Invoice" to add one.'}
                 </td>
               </tr>
@@ -465,47 +434,22 @@ export const InvoicesPage: React.FC = () => {
                       >
                         <Download className="w-3.5 h-3.5" />
                       </button>
-                      {!viewTrash ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(inv)}
-                            className="p-1.5 text-[#4B5563] hover:text-[#222222]"
-                            title="Edit Invoice Title / Date"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSoftDelete(inv)}
-                            className="p-1.5 text-[#4B5563] hover:text-[#C62828]"
-                            title="Move to Trash"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleRestore(inv)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xs hover:bg-emerald-100"
-                            title="Restore Invoice"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>Restore</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteForeverTarget(inv)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-red-50 text-[#C62828] border border-red-200 rounded-xs hover:bg-red-100"
-                            title="Delete Permanently"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>Delete Forever</span>
-                          </button>
-                        </>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(inv)}
+                        className="p-1.5 text-[#4B5563] hover:text-[#222222]"
+                        title="Edit Invoice Title / Date"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openDeleteConfirmation(inv)}
+                        className="p-1.5 text-[#4B5563] hover:text-[#C62828]"
+                        title="Delete Invoice"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </td>
                 </tr>
@@ -732,30 +676,85 @@ export const InvoicesPage: React.FC = () => {
         </div>
       )}
 
-      {/* Permanent Delete Confirmation Modal */}
-      {deleteForeverTarget && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-white p-5 border border-[#E5E7EB] rounded-sm max-w-sm w-full space-y-3">
-            <h3 className="text-sm font-bold text-[#222222]">Permanently Delete Invoice</h3>
-            <p className="text-xs text-[#6B7280]">
-              This will permanently remove <strong>{deleteForeverTarget.title}</strong> from Google Drive and the database. This action cannot be undone.
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
+      {/* Dual Confirmation Modal for Permanent Invoice Deletion */}
+      {deleteTarget && (
+        <div className="fixed inset-0 bg-black/55 z-50 flex items-center justify-center p-4">
+          <div className="bg-white p-5 border border-[#E5E7EB] rounded-sm max-w-sm w-full space-y-3 shadow-xl">
+            <div className="flex items-center justify-between border-b border-[#E5E7EB] pb-2">
+              <h3 className="text-sm font-bold text-[#222222]">
+                {deleteConfirmStep === 1
+                  ? 'Delete Invoice (Confirmation 1 of 2)'
+                  : 'Final Confirmation (2 of 2)'}
+              </h3>
               <button
                 type="button"
-                onClick={() => setDeleteForeverTarget(null)}
-                className="px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm hover:bg-gray-50"
+                disabled={isDeletingInvoice}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteConfirmStep(1);
+                }}
+                className="text-gray-400 hover:text-black disabled:opacity-40"
               >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleDeleteForever}
-                className="px-3 py-1.5 bg-[#C62828] text-white text-xs font-semibold rounded-sm hover:bg-[#B71C1C]"
-              >
-                Delete Forever
+                <X className="w-4 h-4" />
               </button>
             </div>
+
+            {deleteConfirmStep === 1 ? (
+              <>
+                <p className="text-xs text-[#4B5563]">
+                  Are you sure you want to delete <strong>{deleteTarget.title}</strong>? This will permanently remove the invoice from Google Drive and the database.
+                </p>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteTarget(null);
+                      setDeleteConfirmStep(1);
+                    }}
+                    className="px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm hover:bg-gray-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteConfirmStep(2)}
+                    className="px-3 py-1.5 bg-[#C62828] text-white text-xs font-semibold rounded-sm hover:bg-[#B71C1C]"
+                  >
+                    Continue
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xs text-xs text-[#991B1B] space-y-1">
+                  <p className="font-bold">Warning: Permanent &amp; Irreversible</p>
+                  <p>
+                    &ldquo;{deleteTarget.title}&rdquo; ({deleteTarget.original_name || deleteTarget.file_name}) will be permanently erased from Google Drive and cannot be recovered.
+                  </p>
+                </div>
+                <p className="text-xs font-medium text-[#222222]">
+                  Please confirm one final time: permanently delete this invoice?
+                </p>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={isDeletingInvoice}
+                    onClick={() => setDeleteConfirmStep(1)}
+                    className="px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isDeletingInvoice}
+                    onClick={handleConfirmDeleteInvoice}
+                    className="px-3 py-1.5 bg-[#C62828] text-white text-xs font-semibold rounded-sm hover:bg-[#B71C1C] disabled:opacity-60"
+                  >
+                    {isDeletingInvoice ? 'Deleting...' : 'Yes, Delete Permanently'}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

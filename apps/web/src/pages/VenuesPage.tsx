@@ -42,7 +42,6 @@ import {
   MapPin,
   Image as ImageIcon,
   Upload,
-  RotateCcw,
   Download,
   X
 } from 'lucide-react';
@@ -62,7 +61,8 @@ export const VenuesPage: React.FC = () => {
 
   // Venue Photos Gallery & Drive Upload State
   const [galleryVenue, setGalleryVenue] = useState<Venue | null>(null);
-  const [showPhotoTrash, setShowPhotoTrash] = useState(false);
+  const [deletePhotoTarget, setDeletePhotoTarget] = useState<VenuePhoto | null>(null);
+  const [isDeletingPhoto, setIsDeletingPhoto] = useState(false);
   const [galleryUploading, setGalleryUploading] = useState(false);
   const [galleryUploadProgress, setGalleryUploadProgress] = useState(0);
   const [galleryUploadStatus, setGalleryUploadStatus] = useState<string | null>(null);
@@ -423,33 +423,24 @@ export const VenuesPage: React.FC = () => {
     }
   };
 
-  const handleSoftDeletePhoto = async (photo: VenuePhoto) => {
+  const handleDeletePhotoForever = async () => {
+    if (!deletePhotoTarget) return;
+    setIsDeletingPhoto(true);
     try {
       setGalleryError(null);
-      await manageDriveRecord({ action: 'soft-delete', kind: 'VENUE_PHOTO', id: photo.id });
+      await manageDriveRecord({
+        action: 'delete-forever',
+        kind: 'VENUE_PHOTO',
+        id: deletePhotoTarget.id
+      });
       await queryClient.invalidateQueries({ queryKey: ['venue-photos'] });
-    } catch (err: unknown) {
-      setGalleryError(err instanceof Error ? err.message : 'Could not move photo to Trash.');
-    }
-  };
-
-  const handleRestorePhoto = async (photo: VenuePhoto) => {
-    try {
-      setGalleryError(null);
-      await manageDriveRecord({ action: 'restore', kind: 'VENUE_PHOTO', id: photo.id });
-      await queryClient.invalidateQueries({ queryKey: ['venue-photos'] });
-    } catch (err: unknown) {
-      setGalleryError(err instanceof Error ? err.message : 'Could not restore photo.');
-    }
-  };
-
-  const handleDeletePhotoForever = async (photo: VenuePhoto) => {
-    try {
-      setGalleryError(null);
-      await manageDriveRecord({ action: 'delete-forever', kind: 'VENUE_PHOTO', id: photo.id });
-      await queryClient.invalidateQueries({ queryKey: ['venue-photos'] });
+      setDeletePhotoTarget(null);
+      setGalleryUploadStatus('Venue photo permanently deleted.');
+      setTimeout(() => setGalleryUploadStatus(null), 4000);
     } catch (err: unknown) {
       setGalleryError(err instanceof Error ? err.message : 'Could not permanently delete photo.');
+    } finally {
+      setIsDeletingPhoto(false);
     }
   };
 
@@ -536,7 +527,6 @@ export const VenuesPage: React.FC = () => {
                 {coverDrivePhoto ? (
                   <div
                     onClick={() => {
-                      setShowPhotoTrash(false);
                       setGalleryError(null);
                       setGalleryVenue(venue);
                     }}
@@ -581,7 +571,6 @@ export const VenuesPage: React.FC = () => {
                 ) : (
                   <div
                     onClick={() => {
-                      setShowPhotoTrash(false);
                       setGalleryError(null);
                       setGalleryVenue(venue);
                     }}
@@ -652,7 +641,6 @@ export const VenuesPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    setShowPhotoTrash(false);
                     setGalleryError(null);
                     setGalleryVenue(venue);
                   }}
@@ -953,10 +941,9 @@ export const VenuesPage: React.FC = () => {
       )}
       {/* Venue Photos Google Drive Gallery Modal (Custom Aspect Ratios Supported) */}
       {galleryVenue && (() => {
-        const allForVenue = venuePhotos.filter((p) => p.venue_id === galleryVenue.id);
-        const activeList = allForVenue.filter((p) => !p.deleted_at);
-        const trashedList = allForVenue.filter((p) => Boolean(p.deleted_at));
-        const shownList = showPhotoTrash ? trashedList : activeList;
+        const shownList = venuePhotos.filter(
+          (p) => p.venue_id === galleryVenue.id && !p.deleted_at
+        );
 
         return (
           <div className="fixed inset-0 bg-black/55 z-50 flex items-center justify-center p-4">
@@ -971,20 +958,6 @@ export const VenuesPage: React.FC = () => {
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      onClick={() => setShowPhotoTrash(!showPhotoTrash)}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-xs border ${
-                        showPhotoTrash
-                          ? 'bg-[#222222] text-white border-[#222222]'
-                          : 'bg-white text-[#4B5563] border-[#E5E7EB]'
-                      }`}
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      <span>Trash ({trashedList.length})</span>
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => setGalleryVenue(null)}
@@ -1022,30 +995,26 @@ export const VenuesPage: React.FC = () => {
                   </div>
                 ) : null}
 
-                {!showPhotoTrash && (
-                  <label className="flex items-center justify-center gap-2 border-2 border-dashed border-[#D1D5DB] hover:border-[#C62828] rounded-sm p-3 cursor-pointer bg-[#F9FAFB] text-xs font-medium text-[#222222]">
-                    <Upload className="w-4 h-4 text-[#C62828]" />
-                    <span>
-                      {galleryUploading
-                        ? 'Uploading to Google Drive...'
-                        : 'Upload Multiple Photos (JPG, PNG, WebP · Max 2.5 MB each)'}
-                    </span>
-                    <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      multiple
-                      disabled={galleryUploading}
-                      onChange={handleGalleryMultiUpload}
-                      className="hidden"
-                    />
-                  </label>
-                )}
+                <label className="flex items-center justify-center gap-2 border-2 border-dashed border-[#D1D5DB] hover:border-[#C62828] rounded-sm p-3 cursor-pointer bg-[#F9FAFB] text-xs font-medium text-[#222222]">
+                  <Upload className="w-4 h-4 text-[#C62828]" />
+                  <span>
+                    {galleryUploading
+                      ? 'Uploading to Google Drive...'
+                      : 'Upload Multiple Photos (JPG, PNG, WebP · Max 2.5 MB each)'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    disabled={galleryUploading}
+                    onChange={handleGalleryMultiUpload}
+                    className="hidden"
+                  />
+                </label>
 
                 {shownList.length === 0 ? (
                   <div className="py-12 text-center border border-[#E5E7EB] rounded-sm bg-[#F9FAFB] text-xs text-[#6B7280]">
-                    {showPhotoTrash
-                      ? 'Trash is empty.'
-                      : 'No Google Drive photos uploaded for this venue yet.'}
+                    No Google Drive photos uploaded for this venue yet.
                   </div>
                 ) : (
                   <div className="columns-1 sm:columns-2 md:columns-3 gap-3 space-y-3">
@@ -1083,35 +1052,15 @@ export const VenuesPage: React.FC = () => {
                             >
                               <Download className="w-3 h-3" />
                             </button>
-                            {isAdmin && !showPhotoTrash && (
+                            {isAdmin && (
                               <button
                                 type="button"
-                                onClick={() => handleSoftDeletePhoto(photo)}
+                                onClick={() => setDeletePhotoTarget(photo)}
                                 className="p-1 hover:text-[#C62828]"
-                                title="Move photo to Trash"
+                                title="Delete photo permanently"
                               >
                                 <Trash2 className="w-3 h-3" />
                               </button>
-                            )}
-                            {isAdmin && showPhotoTrash && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRestorePhoto(photo)}
-                                  className="p-1 text-emerald-700 hover:underline"
-                                  title="Restore photo"
-                                >
-                                  <RotateCcw className="w-3 h-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeletePhotoForever(photo)}
-                                  className="p-1 text-[#C62828] hover:underline"
-                                  title="Delete Forever"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                </button>
-                              </>
                             )}
                           </div>
                         </div>
@@ -1124,6 +1073,38 @@ export const VenuesPage: React.FC = () => {
           </div>
         );
       })()}
+
+      {/* Confirm Permanent Venue Photo Delete Modal */}
+      {deletePhotoTarget && (
+        <div className="fixed inset-0 bg-black/55 z-[70] flex items-center justify-center p-4">
+          <div className="bg-white p-5 border border-[#E5E7EB] rounded-sm max-w-sm w-full space-y-3 shadow-xl">
+            <h3 className="text-sm font-bold text-[#222222]">Delete Photo Permanently</h3>
+            <p className="text-xs text-[#6B7280]">
+              Are you sure you want to permanently delete{' '}
+              <strong>{deletePhotoTarget.original_name || deletePhotoTarget.file_name}</strong> from
+              Google Drive and the database? This action cannot be undone.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isDeletingPhoto}
+                onClick={() => setDeletePhotoTarget(null)}
+                className="px-3 py-1.5 border border-[#E5E7EB] text-xs rounded-sm hover:bg-gray-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingPhoto}
+                onClick={handleDeletePhotoForever}
+                className="px-3 py-1.5 bg-[#C62828] text-white text-xs font-semibold rounded-sm hover:bg-[#B71C1C] disabled:opacity-60"
+              >
+                {isDeletingPhoto ? 'Deleting...' : 'Delete Permanently'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Fullscreen Lightbox for Drive Photo (Preserves Custom Aspect Ratio) */}
       {lightboxPhoto && (

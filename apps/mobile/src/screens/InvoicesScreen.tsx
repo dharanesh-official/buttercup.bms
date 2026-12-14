@@ -46,7 +46,6 @@ import {
   Image as ImageIcon,
   Plus,
   Receipt,
-  RotateCcw,
   Search,
   ShieldAlert,
   Trash2,
@@ -73,7 +72,6 @@ export const InvoicesScreen: React.FC = () => {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedYear, setSelectedYear] = useState<string>('ALL');
-  const [viewTrash, setViewTrash] = useState(false);
 
   // Modal state
   const [modalVisible, setModalVisible] = useState(false);
@@ -89,9 +87,12 @@ export const InvoicesScreen: React.FC = () => {
   const [uploadCancelPromptOpen, setUploadCancelPromptOpen] = useState(false);
   const uploadAbortRef = useRef<AbortController | null>(null);
 
-  // Preview modal
+  // Preview & Dual Delete Confirmation modal
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<InvoiceRecord | null>(null);
+  const [deleteConfirmStep, setDeleteConfirmStep] = useState<1 | 2>(1);
+  const [isDeletingInvoice, setIsDeletingInvoice] = useState(false);
 
   const { data: invoices = [], isLoading, error: queryError } = useQuery({
     queryKey: ['mobile-invoices'],
@@ -127,15 +128,10 @@ export const InvoicesScreen: React.FC = () => {
     () => invoices.filter((i) => !i.deleted_at),
     [invoices]
   );
-  const trashedInvoices = useMemo(
-    () => invoices.filter((i) => Boolean(i.deleted_at)),
-    [invoices]
-  );
 
   const visibleInvoices = useMemo(() => {
-    const pool = viewTrash ? trashedInvoices : activeInvoices;
     const q = searchTerm.toLowerCase();
-    return pool.filter((inv) => {
+    return activeInvoices.filter((inv) => {
       if (selectedYear !== 'ALL' && String(inv.invoice_year) !== selectedYear) {
         return false;
       }
@@ -146,7 +142,7 @@ export const InvoicesScreen: React.FC = () => {
         (inv.original_name || '').toLowerCase().includes(q)
       );
     });
-  }, [viewTrash, trashedInvoices, activeInvoices, selectedYear, searchTerm]);
+  }, [activeInvoices, selectedYear, searchTerm]);
 
   if (!isAdmin) {
     return (
@@ -358,57 +354,33 @@ export const InvoicesScreen: React.FC = () => {
     }
   };
 
-  const handleSoftDelete = (inv: InvoiceRecord) => {
-    Alert.alert('Move to Trash', `Move "${inv.title}" to Trash? It can be restored anytime.`, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Move to Trash',
-        style: 'destructive',
-        onPress: async () => {
-          try {
-            await manageMobileDriveRecord({ action: 'soft-delete', kind: 'INVOICE', id: inv.id });
-            await queryClient.invalidateQueries({ queryKey: ['mobile-invoices'] });
-          } catch (err: unknown) {
-            Alert.alert('Error', err instanceof Error ? err.message : 'Failed to move to Trash.');
-          }
-        }
-      }
-    ]);
+  const openDeleteConfirmation = (inv: InvoiceRecord) => {
+    setDeleteTarget(inv);
+    setDeleteConfirmStep(1);
   };
 
-  const handleRestore = async (inv: InvoiceRecord) => {
+  const handleConfirmDeleteInvoice = async () => {
+    if (!deleteTarget) return;
+    setIsDeletingInvoice(true);
     try {
-      await manageMobileDriveRecord({ action: 'restore', kind: 'INVOICE', id: inv.id });
+      await manageMobileDriveRecord({
+        action: 'delete-forever',
+        kind: 'INVOICE',
+        id: deleteTarget.id
+      });
       await queryClient.invalidateQueries({ queryKey: ['mobile-invoices'] });
+      const deletedTitle = deleteTarget.title;
+      setDeleteTarget(null);
+      setDeleteConfirmStep(1);
+      const msg = `Invoice "${deletedTitle}" permanently deleted.`;
+      setSuccessMessage(msg);
+      setTimeout(() => setSuccessMessage(null), 5000);
+      Alert.alert('Deleted', msg);
     } catch (err: unknown) {
-      Alert.alert('Error', err instanceof Error ? err.message : 'Could not restore invoice.');
+      Alert.alert('Error', err instanceof Error ? err.message : 'Failed to permanently delete invoice.');
+    } finally {
+      setIsDeletingInvoice(false);
     }
-  };
-
-  const handleDeleteForever = (inv: InvoiceRecord) => {
-    Alert.alert(
-      'Delete Forever',
-      `Permanently remove "${inv.title}" from Google Drive and the database?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete Forever',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await manageMobileDriveRecord({
-                action: 'delete-forever',
-                kind: 'INVOICE',
-                id: inv.id
-              });
-              await queryClient.invalidateQueries({ queryKey: ['mobile-invoices'] });
-            } catch (err: unknown) {
-              Alert.alert('Error', err instanceof Error ? err.message : 'Failed to delete invoice.');
-            }
-          }
-        }
-      ]
-    );
   };
 
   const targetFolderLabel = getInvoiceYearFolderName(getInvoiceYearFromDate(invoiceDate));
@@ -428,15 +400,6 @@ export const InvoicesScreen: React.FC = () => {
         </View>
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-          <TouchableOpacity
-            style={[styles.trashToggleBtn, viewTrash && styles.trashToggleBtnActive]}
-            onPress={() => setViewTrash(!viewTrash)}
-          >
-            <Trash2 size={13} color={viewTrash ? '#FFFFFF' : colors.textSecondary} />
-            <Text style={[styles.trashToggleText, viewTrash && { color: '#FFFFFF' }]}>
-              {trashedInvoices.length}
-            </Text>
-          </TouchableOpacity>
           <TouchableOpacity style={styles.addBtn} onPress={openUploadModal}>
             <Plus size={15} color="#FFFFFF" />
             <Text style={styles.addBtnText}>Add</Text>
@@ -512,8 +475,6 @@ export const InvoicesScreen: React.FC = () => {
             <Text style={styles.emptyText}>
               {isLoading
                 ? 'Loading invoices...'
-                : viewTrash
-                ? 'Trash is empty.'
                 : 'No invoices found. Tap "+ Add" to upload your first invoice.'}
             </Text>
           </View>
@@ -574,38 +535,18 @@ export const InvoicesScreen: React.FC = () => {
                 )}
               </TouchableOpacity>
 
-              {!viewTrash ? (
-                <>
-                  <TouchableOpacity
-                    style={styles.cardActionBtn}
-                    onPress={() => openEditModal(item)}
-                  >
-                    <Edit2 size={13} color={colors.textSecondary} />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.cardActionBtn}
-                    onPress={() => handleSoftDelete(item)}
-                  >
-                    <Trash2 size={13} color={colors.primary} />
-                  </TouchableOpacity>
-                </>
-              ) : (
-                <>
-                  <TouchableOpacity
-                    style={[styles.cardActionBtn, { backgroundColor: '#ECFDF5', borderColor: '#A7F3D0' }]}
-                    onPress={() => handleRestore(item)}
-                  >
-                    <RotateCcw size={13} color="#047857" />
-                    <Text style={[styles.cardActionText, { color: '#047857' }]}>Restore</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.cardActionBtn, { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }]}
-                    onPress={() => handleDeleteForever(item)}
-                  >
-                    <Trash2 size={13} color={colors.primary} />
-                  </TouchableOpacity>
-                </>
-              )}
+              <TouchableOpacity
+                style={styles.cardActionBtn}
+                onPress={() => openEditModal(item)}
+              >
+                <Edit2 size={13} color={colors.textSecondary} />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.cardActionBtn}
+                onPress={() => openDeleteConfirmation(item)}
+              >
+                <Trash2 size={13} color={colors.primary} />
+              </TouchableOpacity>
             </View>
           </View>
         )}
@@ -791,6 +732,99 @@ export const InvoicesScreen: React.FC = () => {
           ) : null}
         </View>
       </Modal>
+
+      {/* Dual Confirmation Modal for Permanent Invoice Deletion */}
+      <Modal
+        visible={Boolean(deleteTarget)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!isDeletingInvoice) {
+            setDeleteTarget(null);
+            setDeleteConfirmStep(1);
+          }
+        }}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.deleteConfirmCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>
+                {deleteConfirmStep === 1
+                  ? 'Delete Invoice (Confirmation 1 of 2)'
+                  : 'Final Confirmation (2 of 2)'}
+              </Text>
+              <TouchableOpacity
+                disabled={isDeletingInvoice}
+                onPress={() => {
+                  setDeleteTarget(null);
+                  setDeleteConfirmStep(1);
+                }}
+              >
+                <X size={20} color={colors.textPrimary} />
+              </TouchableOpacity>
+            </View>
+
+            {deleteTarget ? (
+              deleteConfirmStep === 1 ? (
+                <View style={{ gap: 12 }}>
+                  <Text style={styles.deleteBodyText}>
+                    Are you sure you want to delete <Text style={{ fontWeight: '800' }}>{deleteTarget.title}</Text>? This will permanently remove the invoice from Google Drive and the database.
+                  </Text>
+                  <View style={styles.modalFooter}>
+                    <TouchableOpacity
+                      style={styles.cancelBtn}
+                      onPress={() => {
+                        setDeleteTarget(null);
+                        setDeleteConfirmStep(1);
+                      }}
+                    >
+                      <Text style={styles.cancelBtnText}>Cancel</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.saveBtn}
+                      onPress={() => setDeleteConfirmStep(2)}
+                    >
+                      <Text style={styles.saveBtnText}>Continue</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <View style={{ gap: 10 }}>
+                  <View style={styles.deleteFinalWarningBox}>
+                    <Text style={styles.deleteFinalWarningTitle}>
+                      Warning: Permanent &amp; Irreversible
+                    </Text>
+                    <Text style={styles.deleteFinalWarningSub}>
+                      &ldquo;{deleteTarget.title}&rdquo; ({deleteTarget.original_name || deleteTarget.file_name}) will be permanently erased from Google Drive and cannot be recovered.
+                    </Text>
+                  </View>
+                  <Text style={[styles.deleteBodyText, { fontWeight: '700' }]}>
+                    Please confirm one final time: permanently delete this invoice?
+                  </Text>
+                  <View style={styles.modalFooter}>
+                    <TouchableOpacity
+                      style={[styles.cancelBtn, isDeletingInvoice && { opacity: 0.5 }]}
+                      disabled={isDeletingInvoice}
+                      onPress={() => setDeleteConfirmStep(1)}
+                    >
+                      <Text style={styles.cancelBtnText}>Back</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.saveBtn, isDeletingInvoice && { opacity: 0.6 }]}
+                      disabled={isDeletingInvoice}
+                      onPress={handleConfirmDeleteInvoice}
+                    >
+                      <Text style={styles.saveBtnText}>
+                        {isDeletingInvoice ? 'Deleting...' : 'Yes, Delete Permanently'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              )
+            ) : null}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 };
@@ -819,19 +853,6 @@ const styles = StyleSheet.create({
   },
   title: { fontSize: 17, fontWeight: '800', color: colors.textPrimary },
   subtitle: { fontSize: 11, color: colors.textSecondary, marginTop: 1 },
-  trashToggleBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: '#F9FAFB'
-  },
-  trashToggleBtnActive: { backgroundColor: '#222222', borderColor: '#222222' },
-  trashToggleText: { fontSize: 11, fontWeight: '700', color: colors.textSecondary },
   addBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1076,5 +1097,33 @@ const styles = StyleSheet.create({
   },
   viewerTitle: { fontSize: 15, fontWeight: '800', color: '#FFFFFF' },
   viewerSub: { fontSize: 11, color: '#9CA3AF', marginTop: 2 },
-  viewerBody: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 12 }
+  viewerBody: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 12 },
+  deleteConfirmCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 10,
+    padding: 16
+  },
+  deleteBodyText: {
+    fontSize: 12,
+    color: colors.textPrimary,
+    lineHeight: 18
+  },
+  deleteFinalWarningBox: {
+    padding: 10,
+    borderRadius: 6,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    gap: 4
+  },
+  deleteFinalWarningTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#991B1B'
+  },
+  deleteFinalWarningSub: {
+    fontSize: 11,
+    color: '#991B1B',
+    lineHeight: 16
+  }
 });
