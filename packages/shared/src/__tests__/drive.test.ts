@@ -116,4 +116,36 @@ test('Magic Byte File Validation Accepts Real Media/PDF and Blocks Spoofed Execu
   });
   assert.equal(tooLargeInvoice.ok, false);
   assert.match(tooLargeInvoice.error, /2\.5 MB/);
+
+  // OOXML DOCX / XLSX uploaded with empty or generic octet-stream MIME from mobile/Windows
+  const pkZip = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+  const docxCheck = validateUploadFileSpec({
+    kind: 'INVOICE',
+    fileName: 'contract.docx',
+    claimedMime: 'application/octet-stream',
+    sizeBytes: 4096,
+    headerBytes: pkZip
+  });
+  assert.equal(docxCheck.ok, true);
+  if (docxCheck.ok) {
+    assert.equal(
+      docxCheck.detectedMime,
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    );
+  }
+
+  const xlsxCheck = validateUploadFileSpec({
+    kind: 'INVOICE',
+    fileName: 'ledger.xlsx',
+    claimedMime: '',
+    sizeBytes: 4096,
+    headerBytes: pkZip
+  });
+  assert.equal(xlsxCheck.ok, true);
+  if (xlsxCheck.ok) {
+    assert.equal(
+      xlsxCheck.detectedMime,
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+  }
 });

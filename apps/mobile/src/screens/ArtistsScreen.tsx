@@ -24,11 +24,14 @@ import {
   normalizeCategory,
   normalizeCity,
   mergeCityNames,
-  formatCurrencyINR
+  formatCurrencyINR,
+  hasPhoneDigits,
+  toSafeTelUri
 } from '@buttercup/shared';
 import { Plus, Trash2, Edit2, Search, X, Phone, Calendar } from 'lucide-react-native';
 import { DatePickerField } from '../components/DatePickerField';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
+import { MobilePhoneContactsField } from '../components/MobilePhoneContactsField';
 import { saveMobileCityName, useMobileSavedCities } from '../lib/cities';
 
 export const ArtistsScreen: React.FC = () => {
@@ -104,18 +107,6 @@ export const ArtistsScreen: React.FC = () => {
     setCity(normalizeCity(artist.city || ''));
     setFormError(null);
     setModalVisible(true);
-  };
-
-  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
-    setContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
-  };
-
-  const addContactRow = () => {
-    setContacts((prev) => [...prev, { name: '', phone: '' }]);
-  };
-
-  const removeContactRow = (index: number) => {
-    setContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
   };
 
   const saveArtistMutation = useMutation({
@@ -207,7 +198,7 @@ export const ArtistsScreen: React.FC = () => {
       const cleanCategory = normalizeCategory(categoryInput);
       const cleanedContacts = contacts
         .map((c) => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
-        .filter((c) => c.phone.length > 0);
+        .filter((c) => hasPhoneDigits(c.phone));
 
       const validated = ArtistSchema.parse({
         category: cleanCategory,
@@ -352,7 +343,7 @@ export const ArtistsScreen: React.FC = () => {
                   {itemContacts.map((c, idx) => (
                     <TouchableOpacity
                       key={idx}
-                      onPress={() => Linking.openURL(`tel:${c.phone}`)}
+                      onPress={() => Linking.openURL(toSafeTelUri(c.phone))}
                       activeOpacity={0.7}
                       style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
                     >
@@ -445,39 +436,16 @@ export const ArtistsScreen: React.FC = () => {
               />
 
               {/* 3. Multiple Labeled Contact Numbers */}
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, marginBottom: 4 }}>
-                <Text style={[styles.inputLabel, { marginTop: 0, marginBottom: 0 }]}>Contact Numbers *</Text>
-                <TouchableOpacity
-                  onPress={addContactRow}
-                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 2, paddingHorizontal: 6 }}
-                >
-                  <Plus size={13} color={colors.primary} />
-                  <Text style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>Add Number</Text>
-                </TouchableOpacity>
+              <View style={{ marginTop: 10 }}>
+                <MobilePhoneContactsField
+                  label="Contact Numbers *"
+                  contacts={contacts}
+                  onChange={setContacts}
+                  addLabel="Add Number"
+                  labelPlaceholder="Label (Primary/Office)"
+                  numberPlaceholder="Phone Number"
+                />
               </View>
-
-              {contacts.map((c, idx) => (
-                <View key={idx} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                  <TextInput
-                    style={[styles.input, { flex: 1 }]}
-                    placeholder="Label (Primary/Office)"
-                    value={c.name}
-                    onChangeText={val => handleContactChange(idx, 'name', val)}
-                  />
-                  <TextInput
-                    style={[styles.input, { flex: 1.2 }]}
-                    placeholder="Phone Number"
-                    keyboardType="phone-pad"
-                    value={c.phone}
-                    onChangeText={val => handleContactChange(idx, 'phone', val)}
-                  />
-                  {contacts.length > 1 && (
-                    <TouchableOpacity onPress={() => removeContactRow(idx)} style={{ padding: 6 }}>
-                      <Trash2 size={15} color={colors.primary} />
-                    </TouchableOpacity>
-                  )}
-                </View>
-              ))}
 
               {/* 4. Enquiry Date Picker */}
               <DatePickerField

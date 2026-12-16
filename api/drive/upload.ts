@@ -135,8 +135,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return sendError(res, 400, 'Missing upload idempotency key.');
     }
 
-    // Check idempotency before touching Drive so retries never create duplicates
-    const existing = await findExistingByIdempotency(kind, idempotencyKey);
+    // Check idempotency scoped to caller before touching Drive so retries never create duplicates
+    const existing = await findExistingByIdempotency(kind, idempotencyKey, caller.id);
     if (existing) {
       return sendJson(res, 200, { completed: true, record: existing, deduplicated: true });
     }

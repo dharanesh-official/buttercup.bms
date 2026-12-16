@@ -24,12 +24,14 @@ export interface FinalizeUploadInput {
 
 export async function findExistingByIdempotency(
   kind: DriveUploadKind,
-  idempotencyKey: string
+  idempotencyKey: string,
+  userId?: string
 ): Promise<Record<string, unknown> | null> {
   if (!idempotencyKey) return null;
   const table = kind === 'VENUE_PHOTO' ? 'venue_photos' : 'invoices';
+  const ownerClause = userId ? `&uploaded_by=eq.${encodeURIComponent(userId)}` : '';
   const resp = await supabaseServiceFetch(
-    `/rest/v1/${table}?idempotency_key=eq.${encodeURIComponent(idempotencyKey)}&limit=1`
+    `/rest/v1/${table}?idempotency_key=eq.${encodeURIComponent(idempotencyKey)}${ownerClause}&limit=1`
   );
   if (!resp.ok) return null;
   const rows = (await resp.json()) as Array<Record<string, unknown>>;
@@ -81,7 +83,7 @@ export async function persistCompletedDriveUpload(
 
   if (!insertResp.ok) {
     // Check if an identical concurrent retry already persisted the record
-    const existing = await findExistingByIdempotency(input.kind, input.idempotencyKey);
+    const existing = await findExistingByIdempotency(input.kind, input.idempotencyKey, input.userId);
     if (existing) {
       await deleteDriveFilePermanently(input.driveFileId).catch(() => {});
       return existing;

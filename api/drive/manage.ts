@@ -24,6 +24,8 @@ import {
   setDriveFileTrashed
 } from '../_lib/googleDrive';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 type ManageAction =
   | 'sign-view'
   | 'update-invoice'
@@ -72,6 +74,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const recordId = String(body.id || '').trim();
     if (!action || !recordId) {
       return sendError(res, 400, 'Missing action or record ID.');
+    }
+    if (!UUID_REGEX.test(recordId)) {
+      return sendError(res, 400, 'Invalid record ID format.');
     }
 
     if (action === 'sign-view') {
@@ -184,10 +189,12 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
       const nextYear = getInvoiceYearFromDate(invMeta.data.invoice_date);
       let nextFolderId = current.drive_folder_id;
+      let movedFolder = false;
       if (nextYear !== current.invoice_year) {
         nextFolderId = await ensureInvoiceYearFolder(nextYear);
         if (nextFolderId !== current.drive_folder_id) {
           await moveDriveFileToFolder(current.drive_file_id, nextFolderId, current.drive_folder_id);
+          movedFolder = true;
         }
       }
 
@@ -208,6 +215,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       );
 
       if (!updResp.ok) {
+        if (movedFolder && nextFolderId !== current.drive_folder_id) {
+          await moveDriveFileToFolder(current.drive_file_id, current.drive_folder_id, nextFolderId).catch(() => {});
+        }
         return sendError(res, 500, 'Failed to update invoice details.');
       }
 

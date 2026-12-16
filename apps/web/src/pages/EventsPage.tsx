@@ -13,11 +13,14 @@ import {
   isMissingColumnError,
   normalizeCity,
   mergeCityNames,
-  formatCurrencyINR
+  formatCurrencyINR,
+  hasPhoneDigits,
+  toSafeTelUri
 } from '@buttercup/shared';
 import { formatFriendlyError } from '../lib/security';
 import { saveCityName, useSavedCities } from '../lib/cities';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
+import { PhoneContactsField } from '../components/PhoneContactsField';
 import {
   getFallbackPaymentStatus,
   resolveEventPaymentStatus,
@@ -159,24 +162,12 @@ export const EventsPage: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
-    setCustomerContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
-  };
-
-  const addContactRow = () => {
-    setCustomerContacts((prev) => [...prev, { name: '', phone: '' }]);
-  };
-
-  const removeContactRow = (index: number) => {
-    setCustomerContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
-  };
-
   const saveMutation = useMutation({
     mutationFn: async () => {
       const effectiveEndDate = eventType === 'TICKETED' ? eventStartDate : eventEndDate;
       const cleanedContacts = customerContacts
         .map((c) => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
-        .filter((c) => c.phone.length > 0);
+        .filter((c) => hasPhoneDigits(c.phone));
 
       const validated = EventSchema.parse({
         event_type: eventType,
@@ -512,7 +503,7 @@ export const EventsPage: React.FC = () => {
                             <div key={idx} className="flex items-center gap-1 text-[11px]">
                               <span className="text-[#6B7280]">{c.name}:</span>
                               <a
-                                href={`tel:${c.phone}`}
+                                href={toSafeTelUri(c.phone)}
                                 className="text-[#C62828] hover:underline font-medium"
                                 title={`Click to call ${c.name}`}
                               >
@@ -726,60 +717,14 @@ export const EventsPage: React.FC = () => {
                   </div>
 
                   {/* Multiple Labeled Customer Phone Numbers */}
-                  <div className="space-y-2 bg-[#F8FAFC] p-2.5 border border-[#E5E7EB] rounded-sm">
-                    <div className="flex items-center justify-between">
-                      <label className="block text-xs font-semibold text-[#222222]">
-                        Customer Phone Numbers *
-                      </label>
-                      <button
-                        type="button"
-                        onClick={addContactRow}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C62828] hover:underline"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Add Phone Number</span>
-                      </button>
-                    </div>
-
-                    <div className="space-y-2">
-                      {customerContacts.map((c, idx) => (
-                        <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                          <div className="col-span-5">
-                            <input
-                              type="text"
-                              required
-                              value={c.name}
-                              onChange={(e) => handleContactChange(idx, 'name', e.target.value)}
-                              placeholder="Label (e.g. Primary, Office)"
-                              className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                            />
-                          </div>
-                          <div className={customerContacts.length > 1 ? 'col-span-6' : 'col-span-7'}>
-                            <input
-                              type="tel"
-                              required
-                              value={c.phone}
-                              onChange={(e) => handleContactChange(idx, 'phone', e.target.value)}
-                              placeholder="e.g. 9871122334"
-                              className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                            />
-                          </div>
-                          {customerContacts.length > 1 && (
-                            <div className="col-span-1 flex justify-end">
-                              <button
-                                type="button"
-                                onClick={() => removeContactRow(idx)}
-                                className="p-1 text-gray-400 hover:text-[#C62828]"
-                                title="Remove phone"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                  <PhoneContactsField
+                    label="Customer Phone Numbers *"
+                    contacts={customerContacts}
+                    onChange={setCustomerContacts}
+                    addLabel="Add Phone Number"
+                    labelPlaceholder="Label (e.g. Primary, Office)"
+                    numberPlaceholder="9871122334"
+                  />
 
                   <div className="grid grid-cols-2 gap-2">
                     <div>

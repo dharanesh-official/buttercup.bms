@@ -74,18 +74,11 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const manualSignOutRef = useRef(false);
 
   const buildFallbackProfile = (userId: string, userEmail?: string, metadataName?: string): Profile => {
-    const emailLower = (userEmail || '').toLowerCase();
-    const isDefaultSuper = emailLower === 'info.dheerandharanesh@gmail.com';
-    const isDefaultAdmin = emailLower === 'buttercup.bms@gmail.com' || emailLower === 'buttercup.bsm@gmail.com';
-    const role = isDefaultSuper ? 'SUPER_ADMIN' : isDefaultAdmin ? 'ADMIN' : 'STAFF';
-
     return {
       id: userId,
       email: userEmail || '',
-      full_name:
-        metadataName ||
-        (isDefaultSuper ? 'Super Administrator' : isDefaultAdmin ? 'Admin Operator' : 'Staff User'),
-      role: role as any,
+      full_name: metadataName || userEmail?.split('@')[0] || 'Staff User',
+      role: 'STAFF',
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString()
     };
@@ -223,9 +216,13 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     manualSignOutRef.current = false;
     try {
       const cleanEmail = email.trim();
-      const pwd = password || 'Lakshmiya@1414';
+      const pwd = (password || '').trim();
 
       if (isLiveSupabase) {
+        if (!pwd) {
+          setIsLoading(false);
+          return { error: 'Please enter both email and password.' };
+        }
         const { data, error } = await supabase.auth.signInWithPassword({
           email: cleanEmail,
           password: pwd
@@ -289,8 +286,7 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setIsLoading(false);
   };
 
-  const isSuperAdmin =
-    profile?.role === 'SUPER_ADMIN' || user?.email?.toLowerCase() === 'info.dheerandharanesh@gmail.com';
+  const isSuperAdmin = profile?.role === 'SUPER_ADMIN';
   const isAdmin = isSuperAdmin || profile?.role === 'ADMIN';
   const isStaff =
     profile?.role === 'STAFF' || profile?.role === 'NORMAL_USER' || (!isSuperAdmin && !isAdmin);

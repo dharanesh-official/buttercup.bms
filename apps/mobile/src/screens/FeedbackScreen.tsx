@@ -8,7 +8,8 @@ import {
   Modal,
   FlatList,
   RefreshControl,
-  ActivityIndicator
+  ActivityIndicator,
+  Alert
 } from 'react-native';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { colors } from '../theme/colors';
@@ -157,7 +158,16 @@ export const FeedbackScreen: React.FC = () => {
                 <Text style={styles.badgeText}>{item.category}</Text>
               </View>
               <TouchableOpacity
-                onPress={() => deleteMutation.mutate(item.id)}
+                onPress={() => {
+                  Alert.alert('Delete Note', `Delete "${item.title}"?`, [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Delete',
+                      style: 'destructive',
+                      onPress: () => deleteMutation.mutate(item.id)
+                    }
+                  ]);
+                }}
                 disabled={deleteMutation.isPending}
               >
                 <Trash2 size={16} color={colors.error || '#DC2626'} />

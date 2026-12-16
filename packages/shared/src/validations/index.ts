@@ -95,6 +95,93 @@ export function getContactList(
   return [];
 }
 
+export const DEFAULT_COUNTRY_CODE = '+91';
+
+/**
+ * Splits a phone string into `{ countryCode, number }`, defaulting to `+91` (India).
+ */
+export function splitPhoneCountryAndNumber(
+  rawPhone?: string | null,
+  defaultCode: string = DEFAULT_COUNTRY_CODE
+): { countryCode: string; number: string } {
+  const trimmed = String(rawPhone || '').trim();
+  if (!trimmed) {
+    return { countryCode: defaultCode, number: '' };
+  }
+  const spaceMatch = trimmed.match(/^(\+\d{1,4})\s+(.+)$/);
+  if (spaceMatch) {
+    return {
+      countryCode: spaceMatch[1],
+      number: spaceMatch[2].replace(/\D/g, '')
+    };
+  }
+  const compact = trimmed.replace(/[\s()-]/g, '');
+  if (compact.startsWith('+91')) {
+    return { countryCode: '+91', number: compact.slice(3).replace(/\D/g, '') };
+  }
+  if (compact.startsWith('+')) {
+    const plusMatch = compact.match(/^(\+\d{1,3})(\d{6,14})$/);
+    if (plusMatch) {
+      return { countryCode: plusMatch[1], number: plusMatch[2] };
+    }
+    return { countryCode: defaultCode, number: compact.replace(/\D/g, '') };
+  }
+  const digits = compact.replace(/\D/g, '');
+  if (digits.startsWith('91') && digits.length === 12) {
+    return { countryCode: '+91', number: digits.slice(2) };
+  }
+  if (digits.startsWith('0') && digits.length === 11) {
+    return { countryCode: defaultCode, number: digits.slice(1) };
+  }
+  return { countryCode: defaultCode, number: digits };
+}
+
+/**
+ * Combines country calling code (default `+91`) and local digits into a storable phone string.
+ */
+export function formatPhoneWithCountryCode(
+  countryCode: string,
+  localNumber: string,
+  defaultCode: string = DEFAULT_COUNTRY_CODE
+): string {
+  const cleanDigits = String(localNumber || '').replace(/\D/g, '');
+  if (!cleanDigits) return '';
+  const rawCode = String(countryCode || '').trim();
+  const normalizedCode = rawCode
+    ? rawCode.startsWith('+')
+      ? `+${rawCode.slice(1).replace(/\D/g, '')}`
+      : `+${rawCode.replace(/\D/g, '')}`
+    : defaultCode;
+  const finalCode = normalizedCode === '+' ? defaultCode : normalizedCode;
+  return `${finalCode} ${cleanDigits}`;
+}
+
+/**
+ * Normalizes any raw phone string to include `+91` by default when no country code is present.
+ */
+export function normalizePhoneWithDefaultCountryCode(
+  rawPhone?: string | null,
+  defaultCode: string = DEFAULT_COUNTRY_CODE
+): string {
+  const { countryCode, number } = splitPhoneCountryAndNumber(rawPhone, defaultCode);
+  return formatPhoneWithCountryCode(countryCode, number, defaultCode);
+}
+
+/**
+ * Strips unsafe characters from a phone number before placing it inside a `tel:` URI.
+ */
+export function toSafeTelUri(rawPhone?: string | null): string {
+  const digitsAndPlus = String(rawPhone || '').replace(/[^\d+]/g, '');
+  const clean = digitsAndPlus.startsWith('+')
+    ? `+${digitsAndPlus.slice(1).replace(/\+/g, '')}`
+    : digitsAndPlus.replace(/\+/g, '');
+  return `tel:${clean}`;
+}
+export function hasPhoneDigits(rawPhone?: string | null): boolean {
+  const { number } = splitPhoneCountryAndNumber(rawPhone);
+  return number.length > 0;
+}
+
 /**
  * Checks if a Supabase/PostgREST error indicates a missing column (e.g., before migration runs).
  */
@@ -111,7 +198,14 @@ export function isMissingColumnError(err: any): boolean {
 
 export const ContactEntrySchema = z.object({
   name: z.string().trim().min(1, 'Contact name/label is required'),
-  phone: z.string().trim().min(7, 'Valid phone number is required').max(15, 'Phone number too long')
+  phone: z
+    .string()
+    .trim()
+    .min(7, 'Valid phone number is required')
+    .max(20, 'Phone number too long')
+    .refine((val) => splitPhoneCountryAndNumber(val).number.length >= 7, {
+      message: 'Valid phone number is required'
+    })
 });
 
 export const CategorySchema = z.string()
@@ -146,13 +240,13 @@ export const ArtistSchema = z.object({
   }
   const hasContacts = data.contacts && data.contacts.length > 0;
   if (!hasContacts) {
-    if (!data.phone || data.phone.length < 7) {
+    if (!data.phone || splitPhoneCountryAndNumber(data.phone).number.length < 7) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'At least one valid phone number is required',
         path: ['contacts']
       });
-    } else if (data.phone.length > 15) {
+    } else if (data.phone.length > 20) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Phone number too long',
@@ -179,7 +273,15 @@ export const VenueSchema = z.object({
   area: z.string().trim().optional().nullable().transform((val) => val || ''),
   city: z.string().trim().min(1, 'City is required').transform(normalizeCity),
   description: z.string().trim().optional().nullable().transform((val) => val || null),
-  photo_url: z.string().optional().nullable().transform((val) => val || null)
+  photo_url: z
+    .string()
+    .trim()
+    .optional()
+    .nullable()
+    .transform((val) => val || null)
+    .refine((val) => !val || /^https?:\/\/.+/.test(val), {
+      message: 'Photo URL must start with http:// or https://'
+    })
 }).superRefine((data, ctx) => {
   const hasContacts = data.contacts && data.contacts.length > 0;
   if (!hasContacts) {
@@ -190,7 +292,7 @@ export const VenueSchema = z.object({
         path: ['contacts']
       });
     }
-    if (!data.mobile_number || data.mobile_number.trim().length < 7) {
+    if (!data.mobile_number || splitPhoneCountryAndNumber(data.mobile_number).number.length < 7) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'At least one valid phone number is required',
@@ -277,13 +379,13 @@ export const EventSchema = z.object({
     }
     const hasContacts = data.customer_contacts && data.customer_contacts.length > 0;
     if (!hasContacts) {
-      if (!data.customer_phone || data.customer_phone.trim().length < 7) {
+      if (!data.customer_phone || splitPhoneCountryAndNumber(data.customer_phone).number.length < 7) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: 'At least one valid Customer Phone is required for Corporate Events',
           path: ['customer_contacts']
         });
-      } else if (data.customer_phone.trim().length > 15) {
+      } else if (data.customer_phone.trim().length > 20) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: 'Customer Phone number is too long',

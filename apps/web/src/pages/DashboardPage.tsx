@@ -31,10 +31,32 @@ import {
   Legend
 } from 'recharts';
 import { Link } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
 
 type DateFilter = 'THIS_MONTH' | 'LAST_MONTH' | 'THIS_YEAR' | 'ALL';
 
+function matchesDateFilter(dateStr: string | undefined | null, filter: DateFilter): boolean {
+  if (filter === 'ALL' || !dateStr) return true;
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = now.getMonth() + 1;
+  const thisMonthPrefix = `${year}-${String(month).padStart(2, '0')}`;
+  if (filter === 'THIS_MONTH') {
+    return dateStr.startsWith(thisMonthPrefix);
+  }
+  if (filter === 'LAST_MONTH') {
+    const prevDate = new Date(year, now.getMonth() - 1, 1);
+    const prevPrefix = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
+    return dateStr.startsWith(prevPrefix);
+  }
+  if (filter === 'THIS_YEAR') {
+    return dateStr.startsWith(`${year}-`);
+  }
+  return true;
+}
+
 export const DashboardPage: React.FC = () => {
+  const { isSuperAdmin } = useAuth();
   const [filter, setFilter] = useState<DateFilter>('ALL');
 
   // Fetch all base business entities
@@ -87,7 +109,9 @@ export const DashboardPage: React.FC = () => {
 
   const { data: recentLogs = [] } = useQuery({
     queryKey: ['dashboard-logs'],
+    enabled: isSuperAdmin,
     queryFn: async () => {
+      if (!isSuperAdmin || !isLiveSupabase) return [];
       const { data } = await supabase
         .from('activity_logs')
         .select('*')
@@ -97,15 +121,27 @@ export const DashboardPage: React.FC = () => {
     }
   });
 
-  // Calculate aggregate metrics dynamically from the database
-  const totalArtists = artists.length;
-  const totalEvents = events.length;
-  const upcomingEvents = events.filter((e) => e.status !== 'Completed');
-  const completedEvents = events.filter((e) => e.status === 'Completed');
+  // Apply selected date period filter to dashboard events, linked services, and expenses
+  const filteredEvents = events.filter((e) =>
+    matchesDateFilter(e.event_start_date || e.event_date, filter)
+  );
+  const filteredEventIds = new Set(filteredEvents.map((e) => e.id));
+  const filteredServices =
+    filter === 'ALL' ? services : services.filter((s) => filteredEventIds.has(s.event_id));
+  const filteredExpenses =
+    filter === 'ALL'
+      ? expenses
+      : expenses.filter((ex) => matchesDateFilter(ex.expense_date, filter) || filteredEventIds.has(ex.event_id));
 
-  const totalEventBudgets = events.reduce((sum, e) => sum + Number(e.budget || 0), 0);
-  const servicesSummary = calculateServicesSummary(services);
-  const expensesSummary = calculateExpensesSummary(expenses);
+  // Calculate aggregate metrics dynamically from the filtered dataset
+  const totalArtists = artists.length;
+  const totalEvents = filteredEvents.length;
+  const upcomingEvents = filteredEvents.filter((e) => e.status !== 'Completed');
+  const completedEvents = filteredEvents.filter((e) => e.status === 'Completed');
+
+  const totalEventBudgets = filteredEvents.reduce((sum, e) => sum + Number(e.budget || 0), 0);
+  const servicesSummary = calculateServicesSummary(filteredServices);
+  const expensesSummary = calculateExpensesSummary(filteredExpenses);
 
   // Overall Business Profit = Total Event Budgets - Total Actual Expenses
   const overallProfit = totalEventBudgets - expensesSummary.totalActualExpenses;
@@ -113,15 +149,15 @@ export const DashboardPage: React.FC = () => {
   // Monthly breakdown for Recharts
   const monthlyDataMap: Record<string, { month: string; revenue: number; expense: number; profit: number }> = {};
 
-  events.forEach((ev) => {
-    const monthKey = ev.event_date.slice(0, 7); // YYYY-MM
+  filteredEvents.forEach((ev) => {
+    const monthKey = (ev.event_start_date || ev.event_date).slice(0, 7); // YYYY-MM
     if (!monthlyDataMap[monthKey]) {
       monthlyDataMap[monthKey] = { month: monthKey, revenue: 0, expense: 0, profit: 0 };
     }
     monthlyDataMap[monthKey].revenue += Number(ev.budget || 0);
   });
 
-  expenses.forEach((ex) => {
+  filteredExpenses.forEach((ex) => {
     const monthKey = ex.expense_date.slice(0, 7);
     if (!monthlyDataMap[monthKey]) {
       monthlyDataMap[monthKey] = { month: monthKey, revenue: 0, expense: 0, profit: 0 };

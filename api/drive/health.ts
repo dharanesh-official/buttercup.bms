@@ -1,10 +1,25 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getQueryParams, handlePreflight, sendJson } from '../_lib/http';
+import { getQueryParams, handlePreflight, sendError, sendJson } from '../_lib/http';
 import { getAccessToken } from '../_lib/googleDrive';
-import { supabaseServiceFetch } from '../_lib/supabaseAdmin';
+import { isAdminRole, supabaseServiceFetch, verifyCallerFromRequest } from '../_lib/supabaseAdmin';
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   if (handlePreflight(req, res)) return;
+
+  if (req.method !== 'GET') {
+    return sendError(res, 405, 'Method not allowed.');
+  }
+
+  const caller = await verifyCallerFromRequest(req).catch(() => null);
+  const deep = getQueryParams(req).get('deep') === '1';
+
+  // Unauthenticated callers receive only minimal liveness without probing secrets or OAuth refresh
+  if (!caller || !isAdminRole(caller.role)) {
+    if (deep) {
+      return sendError(res, caller ? 403 : 401, caller ? 'Admin access required for deep diagnostics.' : 'Unauthorized.');
+    }
+    return sendJson(res, 200, { ok: true, status: 'up' });
+  }
 
   const hasSupabaseUrl = Boolean(
     process.env.SUPABASE_URL ||
@@ -29,7 +44,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     hasGoogleRefreshToken &&
     hasSigningSecret;
 
-  const deep = getQueryParams(req).get('deep') === '1';
   if (!deep) {
     return sendJson(res, 200, {
       ok: true,

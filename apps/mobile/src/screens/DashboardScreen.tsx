@@ -38,8 +38,10 @@ import {
   FolderKanban,
   MapPin,
   Clock,
-  ArrowUpRight
+  ArrowUpRight,
+  Receipt
 } from 'lucide-react-native';
+import { readMobileOpeningBalances, readMobileTxAccountMap } from '../lib/bceFinanceFallback';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const CARD_GAP = 12;
@@ -124,7 +126,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ onNavigate }) 
   });
 
   // 6. Live BCE Finance Transactions
-  const { data: financeTransactions = [] } = useQuery({
+  const { data: rawFinanceTransactions = [] } = useQuery({
     queryKey: ['dashboard-bce-transactions'],
     queryFn: async () => {
       if (!isLiveSupabase) return mobileStore.getFinanceTransactions();
@@ -136,22 +138,46 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ onNavigate }) 
     }
   });
 
-  // 7. Live Opening Balance
-  const { data: openingBalance = 0 } = useQuery({
+  const { data: fallbackTxAccountMap = {} } = useQuery({
+    queryKey: ['dashboard-bce-fallback-accounts'],
+    queryFn: readMobileTxAccountMap
+  });
+
+  const financeTransactions: FinanceTransaction[] = rawFinanceTransactions.map((tx) => ({
+    ...tx,
+    account_type:
+      tx.account_type === 'BANK' || tx.account_type === 'CASH'
+        ? tx.account_type
+        : fallbackTxAccountMap[tx.id] ?? 'CASH'
+  }));
+
+  // 7. Live Opening Balances (Bank + Cash aligned with BCE Finance module)
+  const { data: openingBalances = { bank: 0, cash: 0 } } = useQuery({
     queryKey: ['dashboard-bce-opening-bal'],
     queryFn: async () => {
-      if (!isLiveSupabase) return mobileStore.getOpeningBalance();
+      if (!isLiveSupabase) return mobileStore.getOpeningBalances();
       const { data, error } = await supabase
         .from('bce_finance_settings')
-        .select('opening_balance')
+        .select('*')
         .eq('id', 'default')
         .maybeSingle();
-      if (error || !data) {
-        return mobileStore.getOpeningBalance();
+      if (!error && data) {
+        const row = data as any;
+        if (row.opening_bank_balance !== undefined || row.opening_cash_balance !== undefined) {
+          return {
+            bank: Number(row.opening_bank_balance) || 0,
+            cash: Number(row.opening_cash_balance) || 0
+          };
+        }
+        const fb = await readMobileOpeningBalances();
+        if (fb) return fb;
+        return { bank: 0, cash: Number(row.opening_balance) || 0 };
       }
-      return Number(data.opening_balance || 0);
+      const fb = await readMobileOpeningBalances();
+      return fb ?? mobileStore.getOpeningBalances();
     }
   });
+  const openingBalance = openingBalances.bank + openingBalances.cash;
 
   const totalEventBudgets = events.reduce((sum, e) => sum + Number(e.budget || 0), 0);
   const expensesSummary = calculateExpensesSummary(expenses);
@@ -159,7 +185,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ onNavigate }) 
 
   // BCE Cash in Hand Calculation (shared math engine with web)
   const bceSummary = calculateBCECashInHand(
-    openingBalance,
+    openingBalances,
     financeTransactions,
     events,
     expenses
@@ -240,6 +266,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ onNavigate }) 
       icon: ShieldCheck,
       color: '#4F46E5',
       bg: '#EEF2FF',
+      adminOnly: true
+    },
+    {
+      id: 'invoices',
+      title: 'Invoices',
+      badge: 'Drive Vault',
+      icon: Receipt,
+      color: '#B91C1C',
+      bg: '#FEE2E2',
       adminOnly: true
     }
   ];

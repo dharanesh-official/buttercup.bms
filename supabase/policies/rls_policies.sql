@@ -31,7 +31,17 @@ CREATE POLICY "Allow admin or owner to update profile"
 ON public.profiles FOR UPDATE
 TO authenticated
 USING (public.is_admin() OR auth.uid() = id)
-WITH CHECK (public.is_admin() OR auth.uid() = id);
+WITH CHECK (
+  public.is_super_admin()
+  OR (
+    auth.uid() = id
+    AND role = (SELECT p.role FROM public.profiles p WHERE p.id = auth.uid())
+  )
+  OR (
+    public.is_admin()
+    AND role != 'SUPER_ADMIN'
+  )
+);
 
 CREATE POLICY "Allow only admin to delete profile"
 ON public.profiles FOR DELETE

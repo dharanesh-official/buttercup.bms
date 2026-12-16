@@ -19,6 +19,7 @@ import { colors } from '../theme/colors';
 import { isLiveSupabase, supabase } from '../lib/supabase';
 import { mobileStore } from '../lib/mobileStore';
 import { useMobileAuth } from '../context/MobileAuthContext';
+import { MobilePhoneContactsField } from '../components/MobilePhoneContactsField';
 import {
   Venue,
   VenuePhoto,
@@ -29,7 +30,8 @@ import {
   isMissingColumnError,
   formatCurrencyINR,
   normalizeCity,
-  mergeCityNames
+  mergeCityNames,
+  hasPhoneDigits
 } from '@buttercup/shared';
 import {
   isUploadCancelledError,
@@ -134,8 +136,8 @@ export const VenuesScreen: React.FC = () => {
   const saveMutation = useMutation({
     mutationFn: async () => {
       const cleanedContacts = contacts
-        .map((c) => ({ name: c.name.trim(), phone: c.phone.trim() }))
-        .filter((c) => c.name || c.phone);
+        .map((c) => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
+        .filter((c) => hasPhoneDigits(c.phone));
 
       const validated = VenueSchema.parse({
         name,
@@ -346,18 +348,6 @@ export const VenuesScreen: React.FC = () => {
     setQueuedPhotos([]);
     setFormError(null);
     setIsModalOpen(true);
-  };
-
-  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
-    setContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
-  };
-
-  const addContactRow = () => {
-    setContacts((prev) => [...prev, { name: '', phone: '' }]);
-  };
-
-  const removeContactRow = (index: number) => {
-    setContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
   };
 
   const closeModal = () => {
@@ -824,52 +814,14 @@ export const VenuesScreen: React.FC = () => {
                 />
               </View>
 
-              <View style={styles.formField}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                  <Text style={[styles.fieldLabel, { marginBottom: 0 }]}>Contact Numbers *</Text>
-                  <TouchableOpacity
-                    onPress={addContactRow}
-                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 2, paddingHorizontal: 6 }}
-                  >
-                    <Plus size={13} color={colors.primary} />
-                    <Text style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>Add Phone</Text>
-                  </TouchableOpacity>
-                </View>
-
-                {contacts.map((contact, idx) => (
-                  <View
-                    key={idx}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 6,
-                      marginBottom: 8
-                    }}
-                  >
-                    <TextInput
-                      style={[styles.textInput, { flex: 1 }]}
-                      placeholder="Label (Primary/Office)"
-                      value={contact.name}
-                      onChangeText={(val) => handleContactChange(idx, 'name', val)}
-                    />
-                    <TextInput
-                      style={[styles.textInput, { flex: 1.2 }]}
-                      placeholder="Phone Number"
-                      value={contact.phone}
-                      onChangeText={(val) => handleContactChange(idx, 'phone', val)}
-                      keyboardType="phone-pad"
-                    />
-                    {contacts.length > 1 && (
-                      <TouchableOpacity
-                        onPress={() => removeContactRow(idx)}
-                        style={{ padding: 6 }}
-                      >
-                        <Trash2 size={15} color={colors.primary} />
-                      </TouchableOpacity>
-                    )}
-                  </View>
-                ))}
-              </View>
+              <MobilePhoneContactsField
+                label="Contact Numbers *"
+                contacts={contacts}
+                onChange={setContacts}
+                addLabel="Add Phone"
+                labelPlaceholder="Label (Primary/Office)"
+                numberPlaceholder="Phone Number"
+              />
 
               <View style={styles.twoColRow}>
                 <View style={[styles.formField, { flex: 1, marginRight: 8 }]}>

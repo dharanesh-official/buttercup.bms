@@ -67,7 +67,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return sendError(res, 409, 'Upload chunk offset mismatch.');
     }
 
-    const existing = await findExistingByIdempotency(session.kind, session.idempotencyKey);
+    const existing = await findExistingByIdempotency(
+      session.kind,
+      session.idempotencyKey,
+      caller.id
+    );
     if (existing) {
       return sendJson(res, 200, { completed: true, record: existing, deduplicated: true });
     }

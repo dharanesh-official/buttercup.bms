@@ -122,7 +122,11 @@ export function buildUniqueDriveFileName(rawName: string, idempotencyKey?: strin
 /**
  * Inspects file magic bytes to detect true content type without trusting extension alone.
  */
-export function detectMagicByteMime(bytes: Uint8Array, claimedMime?: string | null): string | null {
+export function detectMagicByteMime(
+  bytes: Uint8Array,
+  claimedMime?: string | null,
+  fileName?: string | null
+): string | null {
   if (!bytes || bytes.length < 4) return null;
 
   // Reject executable & script signatures immediately
@@ -174,11 +178,18 @@ export function detectMagicByteMime(bytes: Uint8Array, claimedMime?: string | nu
   // OOXML ZIP container (DOCX / XLSX): PK\x03\x04
   if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
     const claimed = String(claimedMime || '').toLowerCase();
-    if (claimed === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
-      return claimed;
+    const ext = fileName ? getFileExtension(fileName) : '';
+    if (
+      claimed === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+      (ext === '.xlsx' && (!claimed || claimed === 'application/octet-stream' || claimed === 'application/zip' || claimed === 'application/x-zip-compressed'))
+    ) {
+      return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     }
-    if (claimed === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
-      return claimed;
+    if (
+      claimed === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      (ext === '.docx' && (!claimed || claimed === 'application/octet-stream' || claimed === 'application/zip' || claimed === 'application/x-zip-compressed'))
+    ) {
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     }
   }
 
@@ -248,7 +259,7 @@ export function validateUploadFileSpec(params: {
     };
   }
 
-  const detectedMime = detectMagicByteMime(headerBytes, claimedMime);
+  const detectedMime = detectMagicByteMime(headerBytes, claimedMime, fileName);
   const allowedMimes: readonly string[] =
     kind === 'VENUE_PHOTO' ? ALLOWED_VENUE_PHOTO_MIMES : ALLOWED_INVOICE_MIMES;
 

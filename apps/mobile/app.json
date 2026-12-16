@@ -22,6 +22,7 @@
       "package": "com.buttercup.events",
       "permissions": [
         "CAMERA",
+        "READ_CONTACTS",
         "READ_MEDIA_IMAGES",
         "READ_EXTERNAL_STORAGE"
       ]

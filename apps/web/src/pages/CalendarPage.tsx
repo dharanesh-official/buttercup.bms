@@ -10,7 +10,8 @@ import {
   getHolidayForDate,
   getMuhurthamForDate,
   getHolidaysInMonth,
-  getMuhurthamsInMonth
+  getMuhurthamsInMonth,
+  toSafeTelUri
 } from '@buttercup/shared';
 import { ThaliIcon } from '../components/ThaliIcon';
 import {
@@ -482,7 +483,7 @@ export const CalendarPage: React.FC = () => {
                           <div key={idx} className="text-[11px] flex items-center gap-1">
                             <span className="text-[#6B7280]">{c.name}:</span>
                             <a
-                              href={`tel:${c.phone}`}
+                              href={toSafeTelUri(c.phone)}
                               className="text-xs text-[#C62828] hover:underline font-semibold"
                               title={`Click to call ${c.name}`}
                             >

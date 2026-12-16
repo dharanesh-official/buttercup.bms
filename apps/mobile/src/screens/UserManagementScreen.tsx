@@ -40,6 +40,7 @@ export const UserManagementScreen: React.FC = () => {
   // 1. Fetch Profiles
   const { data: rawProfiles = [], isLoading: isProfilesLoading } = useQuery({
     queryKey: ['mobile-profiles'],
+    enabled: isAdmin,
     queryFn: async () => {
       if (!isLiveSupabase) return mobileStore.getProfiles();
       const { data, error } = await supabase

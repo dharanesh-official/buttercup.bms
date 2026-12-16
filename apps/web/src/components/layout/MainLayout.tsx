@@ -1,5 +1,6 @@
 import React from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../../context/AuthContext';
 import {
   LayoutDashboard,
@@ -18,10 +19,12 @@ import {
 
 export const MainLayout: React.FC = () => {
   const { profile, signOut, isSuperAdmin, isAdmin } = useAuth();
+  const queryClient = useQueryClient();
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const navigate = useNavigate();
 
   const handleSignOut = async () => {
+    queryClient.clear();
     await signOut();
     navigate('/login');
   };

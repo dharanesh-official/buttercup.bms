@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User, Session } from '@supabase/supabase-js';
-import { supabase, logUserActivity } from '../lib/supabase';
+import { supabase, logUserActivity, isLiveSupabase } from '../lib/supabase';
 import { Profile } from '@buttercup/shared';
 
 interface AuthContextType {
@@ -27,10 +27,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [profile, setProfile] = useState<Profile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Check if offline/demo session was saved locally
+  // Check if offline/demo session was saved locally (only permitted when live Supabase is unconfigured)
   useEffect(() => {
     const savedDemo = localStorage.getItem('buttercup_demo_profile');
-    if (savedDemo) {
+    if (savedDemo && !isLiveSupabase) {
       try {
         const parsedProfile = JSON.parse(savedDemo) as Profile;
         setProfile(parsedProfile);
@@ -47,6 +47,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch (e) {
         localStorage.removeItem('buttercup_demo_profile');
       }
+    } else if (savedDemo && isLiveSupabase) {
+      localStorage.removeItem('buttercup_demo_profile');
     }
 
     supabase.auth.getSession().then(({ data: { session } }) => {
@@ -67,7 +69,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       if (session?.user) {
         fetchProfile(session.user.id).finally(() => setIsLoading(false));
-      } else if (!localStorage.getItem('buttercup_demo_profile')) {
+      } else if (isLiveSupabase || !localStorage.getItem('buttercup_demo_profile')) {
         setProfile(null);
         setIsLoading(false);
       }
@@ -159,7 +161,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           id: userId,
           email: user?.email || '',
           full_name: user?.user_metadata?.full_name || 'Authorized User',
-          role: 'ADMIN',
+          role: 'STAFF',
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
         });
@@ -172,6 +174,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const loginDemoUser = (role: 'SUPER_ADMIN' | 'ADMIN' | 'STAFF' = 'SUPER_ADMIN') => {
+    if (isLiveSupabase) return;
     let email = 'info.dheerandharanesh@gmail.com';
     let full_name = 'Super Administrator';
     if (role === 'ADMIN') {

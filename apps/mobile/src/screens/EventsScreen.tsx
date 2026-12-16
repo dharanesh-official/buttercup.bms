@@ -10,12 +10,14 @@ import {
   Alert,
   FlatList,
   Linking,
-  ActivityIndicator
+  ActivityIndicator,
+  Dimensions
 } from 'react-native';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { colors } from '../theme/colors';
 import { isLiveSupabase, supabase } from '../lib/supabase';
 import { mobileStore } from '../lib/mobileStore';
+import { MobilePhoneContactsField } from '../components/MobilePhoneContactsField';
 import {
   EventRecord,
   EventPaymentStatus,
@@ -32,6 +34,8 @@ import {
   EventTodoItemSchema,
   PAYMENT_CHECK_MESSAGES,
   parseEventTodoLists,
+  hasPhoneDigits,
+  toSafeTelUri,
   EVENT_FEEDBACK_FALLBACK_PREFIX,
   parseEventFeedbackList,
   serializeEventFeedbackList,
@@ -69,6 +73,8 @@ import {
   Save,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
+  ArrowLeft,
   Check
 } from 'lucide-react-native';
 import * as Print from 'expo-print';
@@ -87,12 +93,17 @@ import { DatePickerField } from '../components/DatePickerField';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
 import { saveMobileCityName, useMobileSavedCities } from '../lib/cities';
 
+const { width: EVENT_SCREEN_WIDTH } = Dimensions.get('window');
+const MODULE_CARD_GAP = 12;
+const MODULE_CARD_WIDTH = (EVENT_SCREEN_WIDTH - 28 - MODULE_CARD_GAP) / 2;
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 const TODO_FALLBACK_FILE = FileSystem.documentDirectory
@@ -482,18 +493,6 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
     setIsCompleted(ev.status === 'Completed');
     setFormError(null);
     setModalVisible(true);
-  };
-
-  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
-    setCustomerContacts(prev => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
-  };
-
-  const addContactRow = () => {
-    setCustomerContacts(prev => [...prev, { name: '', phone: '' }]);
-  };
-
-  const removeContactRow = (index: number) => {
-    setCustomerContacts(prev => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
   };
 
   // Open Add Service Modal
@@ -990,7 +989,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
       const effectiveEndDate = eventType === 'TICKETED' ? eventStartDate : eventEndDate;
       const cleanedContacts = customerContacts
         .map(c => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
-        .filter(c => c.phone.length > 0);
+        .filter(c => hasPhoneDigits(c.phone));
 
       const validated = EventSchema.parse({
         event_type: eventType,
@@ -1358,7 +1357,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                         {getContactList(item.customer_contacts, 'Primary', item.customer_phone).map((c, idx) => (
                           <TouchableOpacity
                             key={idx}
-                            onPress={() => Linking.openURL(`tel:${c.phone}`)}
+                            onPress={() => Linking.openURL(toSafeTelUri(c.phone))}
                             activeOpacity={0.7}
                           >
                             <Text style={[styles.customerText, { color: colors.primary, fontWeight: '700' }]}>
@@ -1453,7 +1452,17 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
 
       {/* Event Details Sheet */}
       {selectedEvent && financials && (
-        <Modal visible={!!selectedEvent} animationType="slide">
+        <Modal
+          visible={!!selectedEvent}
+          animationType="slide"
+          onRequestClose={() => {
+            if (detailTab !== 'overview') {
+              setDetailTab('overview');
+            } else {
+              setSelectedEventId(null);
+            }
+          }}
+        >
           <View style={styles.detailContainer}>
             <View style={styles.detailHeader}>
               <View style={{ flex: 1 }}>
@@ -1471,7 +1480,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                       {getContactList(selectedEvent.customer_contacts, 'Primary', selectedEvent.customer_phone).map((c, idx) => (
                         <TouchableOpacity
                           key={idx}
-                          onPress={() => Linking.openURL(`tel:${c.phone}`)}
+                          onPress={() => Linking.openURL(toSafeTelUri(c.phone))}
                           activeOpacity={0.7}
                         >
                           <Text style={{ fontSize: 12, color: colors.primary, fontWeight: '700' }}>
@@ -1515,41 +1524,326 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
               </View>
             </View>
 
-            {/* 5 Navigation Tabs (Self-Feedback right before Reports & PDF) */}
-            <View style={styles.detailTabBar}>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.detailTabScroll}
-              >
-                {[
-                  { key: 'overview', label: 'Overview', icon: FileText },
-                  { key: 'services', label: `Services (${services.length})`, icon: Layers },
-                  { key: 'expenses', label: `Expenses (${expenses.length})`, icon: CreditCard },
-                  { key: 'feedback', label: `Self-Feedback (${feedbackEntries.length})`, icon: MessageSquare },
-                  { key: 'reports', label: 'Reports & PDF', icon: Download }
-                ].map((tab) => {
-                  const isActive = detailTab === tab.key;
-                  return (
-                    <TouchableOpacity
-                      key={tab.key}
-                      style={[styles.detailTabItem, isActive && styles.detailTabItemActive]}
-                      onPress={() => setDetailTab(tab.key as any)}
-                      activeOpacity={0.7}
-                    >
-                      <tab.icon size={14} color={isActive ? colors.primary : '#64748B'} />
-                      <Text style={[styles.detailTabLabel, isActive && styles.detailTabLabelActive]}>
-                        {tab.label}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-            </View>
+            {/* Module Back Bar when inside a specific module */}
+            {detailTab !== 'overview' && (() => {
+              const moduleHeaderMeta: Record<
+                'services' | 'expenses' | 'feedback' | 'reports',
+                { title: string; color: string; bg: string; icon: any }
+              > = {
+                services: { title: `Services (${services.length})`, color: '#2563EB', bg: '#EFF6FF', icon: Layers },
+                expenses: { title: `Expenses (${expenses.length})`, color: '#D97706', bg: '#FFFBEB', icon: CreditCard },
+                feedback: { title: `Self-Feedback (${feedbackEntries.length})`, color: '#DB2777', bg: '#FDF2F8', icon: MessageSquare },
+                reports: { title: 'Reports & PDF', color: '#059669', bg: '#ECFDF5', icon: Download }
+              };
+              const activeMeta = moduleHeaderMeta[detailTab];
+              const ActiveIcon = activeMeta.icon;
+              return (
+                <View style={styles.moduleNavBar}>
+                  <TouchableOpacity
+                    style={styles.moduleBackBtn}
+                    onPress={() => setDetailTab('overview')}
+                    activeOpacity={0.75}
+                  >
+                    <ArrowLeft size={15} color="#0F172A" />
+                    <Text style={styles.moduleBackText}>Overview</Text>
+                  </TouchableOpacity>
+                  <View style={[styles.moduleActiveBadge, { backgroundColor: activeMeta.bg }]}>
+                    <ActiveIcon size={13} color={activeMeta.color} />
+                    <Text style={[styles.moduleActiveBadgeText, { color: activeMeta.color }]}>
+                      {activeMeta.title}
+                    </Text>
+                  </View>
+                </View>
+              );
+            })()}
 
-            {/* TAB 1: OVERVIEW */}
+            {/* DEFAULT OVERVIEW SCREEN: 1st Card = To-Do List, followed by Other Module Cards & Event Details */}
             {detailTab === 'overview' && (
-              <ScrollView contentContainerStyle={{ padding: 14, gap: 12 }}>
+              <ScrollView
+                contentContainerStyle={{ padding: 14, gap: 16, paddingBottom: 32 }}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
+              >
+                {/* 1st Card: Redesigned Event To-Do List Card */}
+                {(() => {
+                  const totalTasks = todoLists.reduce((acc, l) => acc + l.items.length, 0);
+                  const doneTasks = todoLists.reduce(
+                    (acc, l) => acc + l.items.filter((i) => i.status === 'Completed').length,
+                    0
+                  );
+                  const allTasksCompleted = totalTasks > 0 && doneTasks === totalTasks;
+                  return (
+                    <View style={styles.todoCardModern}>
+                      <View style={styles.todoHeaderModern}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                          <View style={[styles.moduleIconCircle, { backgroundColor: '#FEF2F2' }]}>
+                            <ListTodo size={20} color="#DC2626" />
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.todoCardTitle}>To-Do List</Text>
+                            <Text style={styles.todoSubtext}>
+                              Tap any task to toggle Pending / Completed
+                            </Text>
+                          </View>
+                        </View>
+                        <View
+                          style={[
+                            styles.badgePill,
+                            { backgroundColor: allTasksCompleted ? '#ECFDF5' : '#FEF2F2' }
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.badgePillText,
+                              { color: allTasksCompleted ? '#059669' : '#DC2626' }
+                            ]}
+                          >
+                            {doneTasks}/{totalTasks} Done
+                          </Text>
+                        </View>
+                      </View>
+
+                      {todoSavedBanner ? (
+                        <View style={styles.todoSavedBanner}>
+                          <Text style={styles.todoSavedText}>{todoSavedBanner}</Text>
+                        </View>
+                      ) : null}
+
+                      {todoError ? (
+                        <View style={[styles.errorBox, { marginTop: 10, marginBottom: 0 }]}>
+                          <Text style={styles.errorText}>{todoError}</Text>
+                        </View>
+                      ) : null}
+
+                      <View style={styles.todoCreateRow}>
+                        <TextInput
+                          style={styles.todoListInputModern}
+                          placeholder="New to-do list name (e.g. Stage Setup)..."
+                          placeholderTextColor="#94A3B8"
+                          value={newTodoListTitle}
+                          onChangeText={setNewTodoListTitle}
+                        />
+                        <TouchableOpacity
+                          style={[styles.todoCreateBtnModern, persistTodoListsMutation.isPending && { opacity: 0.6 }]}
+                          disabled={persistTodoListsMutation.isPending}
+                          onPress={handleCreateTodoList}
+                          activeOpacity={0.8}
+                        >
+                          <Plus size={14} color="#FFFFFF" />
+                          <Text style={styles.todoCreateBtnText}>Create</Text>
+                        </TouchableOpacity>
+                      </View>
+
+                      {todoLists.length === 0 ? (
+                        <View style={styles.todoEmptyBoxModern}>
+                          <Text style={styles.todoEmptyHintText}>
+                            No to-do lists created yet. Create a list above to track tasks.
+                          </Text>
+                        </View>
+                      ) : (
+                        <View style={{ gap: 10, marginTop: 12 }}>
+                          {todoLists.map((list) => {
+                            const doneCount = list.items.filter((i) => i.status === 'Completed').length;
+                            const totalCount = list.items.length;
+                            const allDone = totalCount > 0 && doneCount === totalCount;
+                            return (
+                              <View key={list.id} style={styles.todoListBoxModern}>
+                                <View style={styles.todoListHeaderModern}>
+                                  <View style={{ flex: 1 }}>
+                                    <Text style={styles.todoListTitle}>{list.title}</Text>
+                                    <Text style={styles.todoListMeta}>
+                                      {doneCount} of {totalCount} completed
+                                    </Text>
+                                  </View>
+                                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                    <View
+                                      style={[
+                                        styles.todoProgressPill,
+                                        { backgroundColor: allDone ? '#DCFCE7' : '#FEF3C7' }
+                                      ]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.todoProgressText,
+                                          { color: allDone ? '#15803D' : '#92400E' }
+                                        ]}
+                                      >
+                                        {allDone ? 'Completed' : `${doneCount}/${totalCount}`}
+                                      </Text>
+                                    </View>
+                                    <TouchableOpacity
+                                      onPress={() =>
+                                        Alert.alert('Delete To-Do List', `Remove "${list.title}"?`, [
+                                          { text: 'Cancel', style: 'cancel' },
+                                          {
+                                            text: 'Delete',
+                                            style: 'destructive',
+                                            onPress: () => handleDeleteTodoList(list.id)
+                                          }
+                                        ])
+                                      }
+                                      style={{ padding: 2 }}
+                                    >
+                                      <Trash2 size={14} color={colors.textMuted} />
+                                    </TouchableOpacity>
+                                  </View>
+                                </View>
+
+                                <View style={{ padding: 10, gap: 6 }}>
+                                  {list.items.length === 0 ? (
+                                    <Text style={styles.todoEmptyTasksText}>
+                                      No tasks yet. Add a task description below.
+                                    </Text>
+                                  ) : (
+                                    list.items.map((item) => {
+                                      const isDone = item.status === 'Completed';
+                                      return (
+                                        <TouchableOpacity
+                                          key={item.id}
+                                          activeOpacity={0.75}
+                                          onPress={() => handleToggleTodoItem(list.id, item.id)}
+                                          style={[
+                                            styles.todoItemRowModern,
+                                            isDone && styles.todoItemRowDone
+                                          ]}
+                                        >
+                                          {isDone ? (
+                                            <CheckSquare size={17} color="#047857" />
+                                          ) : (
+                                            <Square size={17} color={colors.textMuted} />
+                                          )}
+                                          <Text
+                                            style={[
+                                              styles.todoItemDesc,
+                                              isDone && styles.todoItemDescDone
+                                            ]}
+                                          >
+                                            {item.description}
+                                          </Text>
+                                          <View
+                                            style={[
+                                              styles.todoStatusBadge,
+                                              { backgroundColor: isDone ? '#D1FAE5' : '#FEF3C7' }
+                                            ]}
+                                          >
+                                            <Text
+                                              style={[
+                                                styles.todoStatusText,
+                                                { color: isDone ? '#065F46' : '#92400E' }
+                                              ]}
+                                            >
+                                              {item.status}
+                                            </Text>
+                                          </View>
+                                          <TouchableOpacity
+                                            onPress={() => handleDeleteTodoItem(list.id, item.id)}
+                                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                          >
+                                            <X size={14} color={colors.textMuted} />
+                                          </TouchableOpacity>
+                                        </TouchableOpacity>
+                                      );
+                                    })
+                                  )}
+
+                                  <View style={styles.todoAddTaskRow}>
+                                    <TextInput
+                                      style={styles.todoTaskInputModern}
+                                      placeholder="Add task description..."
+                                      placeholderTextColor="#94A3B8"
+                                      value={taskInputByListId[list.id] || ''}
+                                      onChangeText={(txt) =>
+                                        setTaskInputByListId((prev) => ({ ...prev, [list.id]: txt }))
+                                      }
+                                    />
+                                    <TouchableOpacity
+                                      style={[styles.todoAddTaskBtn, persistTodoListsMutation.isPending && { opacity: 0.6 }]}
+                                      disabled={persistTodoListsMutation.isPending}
+                                      onPress={() => handleAddTodoTask(list.id)}
+                                    >
+                                      <Text style={styles.todoAddTaskBtnText}>+ Add</Text>
+                                    </TouchableOpacity>
+                                  </View>
+                                </View>
+                              </View>
+                            );
+                          })}
+                        </View>
+                      )}
+                    </View>
+                  );
+                })()}
+
+                {/* Other Module Cards Grid (2-column layout matching Dashboard design; no separate Overview card) */}
+                <View style={{ gap: 10 }}>
+                  <Text style={styles.modulesSectionTitle}>Modules</Text>
+                  <View style={styles.modulesGrid}>
+                    {[
+                      {
+                        key: 'services' as const,
+                        title: 'Services',
+                        badge: `${services.length} ${services.length === 1 ? 'Item' : 'Items'}`,
+                        icon: Layers,
+                        color: '#2563EB',
+                        bg: '#EFF6FF'
+                      },
+                      {
+                        key: 'expenses' as const,
+                        title: 'Expenses',
+                        badge: `${expenses.length} Logged`,
+                        icon: CreditCard,
+                        color: '#D97706',
+                        bg: '#FFFBEB'
+                      },
+                      {
+                        key: 'feedback' as const,
+                        title: 'Self-Feedback',
+                        badge: `${feedbackEntries.length} Notes`,
+                        icon: MessageSquare,
+                        color: '#DB2777',
+                        bg: '#FDF2F8'
+                      },
+                      {
+                        key: 'reports' as const,
+                        title: 'Reports & PDF',
+                        badge: 'P&L Ready',
+                        icon: Download,
+                        color: '#059669',
+                        bg: '#ECFDF5'
+                      }
+                    ].map((mod) => {
+                      const ModIcon = mod.icon;
+                      return (
+                        <TouchableOpacity
+                          key={mod.key}
+                          style={styles.moduleTile}
+                          onPress={() => setDetailTab(mod.key)}
+                          activeOpacity={0.75}
+                        >
+                          <View style={styles.moduleTileTop}>
+                            <View style={[styles.moduleIconCircle, { backgroundColor: mod.bg }]}>
+                              <ModIcon size={20} color={mod.color} />
+                            </View>
+                            <ChevronRight size={16} color="#CBD5E1" />
+                          </View>
+
+                          <View style={styles.moduleTileBottom}>
+                            <Text style={styles.moduleTileTitle} numberOfLines={1}>
+                              {mod.title}
+                            </Text>
+                            <View style={[styles.badgePill, { backgroundColor: mod.bg }]}>
+                              <Text style={[styles.badgePillText, { color: mod.color }]} numberOfLines={1}>
+                                {mod.badge}
+                              </Text>
+                            </View>
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                {/* Financial Summary Cards */}
                 <View style={styles.kpiGrid}>
                   <View style={styles.kpiTile}>
                     <Text style={styles.kpiSub}>AGREED BUDGET</Text>
@@ -1580,9 +1874,9 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                 </View>
 
                 {/* Event & Client/Venue Info Card */}
-                <View style={styles.detailCard}>
+                <View style={styles.detailCardModern}>
                   <Text style={styles.sectionHeaderTitle}>EVENT INFORMATION</Text>
-                  <View style={{ gap: 8, marginTop: 8 }}>
+                  <View style={{ gap: 8, marginTop: 10 }}>
                     <View style={styles.infoRow}>
                       <Text style={styles.infoLabel}>Event Type:</Text>
                       <Text style={styles.infoVal}>
@@ -1598,7 +1892,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                     {getContactList(selectedEvent.customer_contacts, 'Primary', selectedEvent.customer_phone).map((c, idx) => (
                       <View key={idx} style={styles.infoRow}>
                         <Text style={styles.infoLabel}>Phone ({c.name}):</Text>
-                        <TouchableOpacity onPress={() => Linking.openURL(`tel:${c.phone}`)}>
+                        <TouchableOpacity onPress={() => Linking.openURL(toSafeTelUri(c.phone))}>
                           <Text style={[styles.infoVal, { color: colors.primary, fontWeight: '700' }]}>
                             📞 {c.phone}
                           </Text>
@@ -1702,196 +1996,8 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                   </View>
                 </View>
 
-                {/* Event To-Do Lists Card */}
-                <View style={styles.detailCard}>
-                  <View style={styles.todoHeaderRow}>
-                    <View style={{ flex: 1 }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <ListTodo size={15} color={colors.primary} />
-                        <Text style={styles.sectionTitle}>Event To-Do Lists</Text>
-                      </View>
-                      <Text style={styles.todoSubtext}>
-                        Tap any task to toggle between Pending and Completed.
-                      </Text>
-                    </View>
-                    <View style={styles.countBadge}>
-                      <Text style={styles.countBadgeText}>
-                        {todoLists.reduce((acc, l) => acc + l.items.filter((i) => i.status === 'Completed').length, 0)}/
-                        {todoLists.reduce((acc, l) => acc + l.items.length, 0)} Done
-                      </Text>
-                    </View>
-                  </View>
-
-                  {todoSavedBanner ? (
-                    <View style={styles.todoSavedBanner}>
-                      <Text style={styles.todoSavedText}>{todoSavedBanner}</Text>
-                    </View>
-                  ) : null}
-
-                  {todoError ? (
-                    <View style={[styles.errorBox, { marginTop: 8, marginBottom: 0 }]}>
-                      <Text style={styles.errorText}>{todoError}</Text>
-                    </View>
-                  ) : null}
-
-                  <View style={styles.todoCreateRow}>
-                    <TextInput
-                      style={styles.todoListInput}
-                      placeholder="New to-do list name (e.g. Stage Setup)..."
-                      placeholderTextColor={colors.textMuted}
-                      value={newTodoListTitle}
-                      onChangeText={setNewTodoListTitle}
-                    />
-                    <TouchableOpacity
-                      style={[styles.todoCreateBtn, persistTodoListsMutation.isPending && { opacity: 0.6 }]}
-                      disabled={persistTodoListsMutation.isPending}
-                      onPress={handleCreateTodoList}
-                    >
-                      <Plus size={14} color="#FFFFFF" />
-                      <Text style={styles.todoCreateBtnText}>Create</Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  {todoLists.length === 0 ? (
-                    <View style={styles.todoEmptyBox}>
-                      <Text style={styles.emptyCardText}>
-                        No to-do lists created yet. Create a list above to track tasks.
-                      </Text>
-                    </View>
-                  ) : (
-                    <View style={{ gap: 10, marginTop: 10 }}>
-                      {todoLists.map((list) => {
-                        const doneCount = list.items.filter((i) => i.status === 'Completed').length;
-                        const totalCount = list.items.length;
-                        const allDone = totalCount > 0 && doneCount === totalCount;
-                        return (
-                          <View key={list.id} style={styles.todoListBox}>
-                            <View style={styles.todoListHeader}>
-                              <View style={{ flex: 1 }}>
-                                <Text style={styles.todoListTitle}>{list.title}</Text>
-                                <Text style={styles.todoListMeta}>
-                                  {doneCount} of {totalCount} completed
-                                </Text>
-                              </View>
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                                <View
-                                  style={[
-                                    styles.todoProgressPill,
-                                    { backgroundColor: allDone ? '#DCFCE7' : '#FEF3C7' }
-                                  ]}
-                                >
-                                  <Text
-                                    style={[
-                                      styles.todoProgressText,
-                                      { color: allDone ? '#15803D' : '#92400E' }
-                                    ]}
-                                  >
-                                    {allDone ? 'Completed' : `${doneCount}/${totalCount}`}
-                                  </Text>
-                                </View>
-                                <TouchableOpacity
-                                  onPress={() =>
-                                    Alert.alert('Delete To-Do List', `Remove "${list.title}"?`, [
-                                      { text: 'Cancel', style: 'cancel' },
-                                      {
-                                        text: 'Delete',
-                                        style: 'destructive',
-                                        onPress: () => handleDeleteTodoList(list.id)
-                                      }
-                                    ])
-                                  }
-                                  style={{ padding: 2 }}
-                                >
-                                  <Trash2 size={14} color={colors.textMuted} />
-                                </TouchableOpacity>
-                              </View>
-                            </View>
-
-                            <View style={{ padding: 10, gap: 6 }}>
-                              {list.items.length === 0 ? (
-                                <Text style={styles.todoEmptyTasksText}>
-                                  No tasks yet. Add a task description below.
-                                </Text>
-                              ) : (
-                                list.items.map((item) => {
-                                  const isDone = item.status === 'Completed';
-                                  return (
-                                    <TouchableOpacity
-                                      key={item.id}
-                                      activeOpacity={0.75}
-                                      onPress={() => handleToggleTodoItem(list.id, item.id)}
-                                      style={[
-                                        styles.todoItemRow,
-                                        isDone && styles.todoItemRowDone
-                                      ]}
-                                    >
-                                      {isDone ? (
-                                        <CheckSquare size={17} color="#047857" />
-                                      ) : (
-                                        <Square size={17} color={colors.textMuted} />
-                                      )}
-                                      <Text
-                                        style={[
-                                          styles.todoItemDesc,
-                                          isDone && styles.todoItemDescDone
-                                        ]}
-                                      >
-                                        {item.description}
-                                      </Text>
-                                      <View
-                                        style={[
-                                          styles.todoStatusBadge,
-                                          { backgroundColor: isDone ? '#D1FAE5' : '#FEF3C7' }
-                                        ]}
-                                      >
-                                        <Text
-                                          style={[
-                                            styles.todoStatusText,
-                                            { color: isDone ? '#065F46' : '#92400E' }
-                                          ]}
-                                        >
-                                          {item.status}
-                                        </Text>
-                                      </View>
-                                      <TouchableOpacity
-                                        onPress={() => handleDeleteTodoItem(list.id, item.id)}
-                                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                                      >
-                                        <X size={14} color={colors.textMuted} />
-                                      </TouchableOpacity>
-                                    </TouchableOpacity>
-                                  );
-                                })
-                              )}
-
-                              <View style={styles.todoAddTaskRow}>
-                                <TextInput
-                                  style={styles.todoTaskInput}
-                                  placeholder="Add task description..."
-                                  placeholderTextColor={colors.textMuted}
-                                  value={taskInputByListId[list.id] || ''}
-                                  onChangeText={(txt) =>
-                                    setTaskInputByListId((prev) => ({ ...prev, [list.id]: txt }))
-                                  }
-                                />
-                                <TouchableOpacity
-                                  style={[styles.todoAddTaskBtn, persistTodoListsMutation.isPending && { opacity: 0.6 }]}
-                                  disabled={persistTodoListsMutation.isPending}
-                                  onPress={() => handleAddTodoTask(list.id)}
-                                >
-                                  <Text style={styles.todoAddTaskBtnText}>+ Add</Text>
-                                </TouchableOpacity>
-                              </View>
-                            </View>
-                          </View>
-                        );
-                      })}
-                    </View>
-                  )}
-                </View>
-
                 {/* Actions Row */}
-                <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
+                <View style={{ flexDirection: 'row', gap: 10 }}>
                   {selectedEvent.status !== 'Completed' ? (
                     <TouchableOpacity
                       style={[styles.actionBtn, { backgroundColor: '#047857', flex: 1 }]}
@@ -2425,39 +2531,16 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                     onChangeText={setCustomerName}
                   />
 
-                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, marginBottom: 4 }}>
-                    <Text style={[styles.inputLabel, { marginTop: 0, marginBottom: 0 }]}>Customer Phone Numbers *</Text>
-                    <TouchableOpacity
-                      onPress={addContactRow}
-                      style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 2, paddingHorizontal: 6 }}
-                    >
-                      <Plus size={13} color={colors.primary} />
-                      <Text style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>Add Phone</Text>
-                    </TouchableOpacity>
+                  <View style={{ marginTop: 10 }}>
+                    <MobilePhoneContactsField
+                      label="Customer Phone Numbers *"
+                      contacts={customerContacts}
+                      onChange={setCustomerContacts}
+                      addLabel="Add Phone"
+                      labelPlaceholder="Label (Primary/Office)"
+                      numberPlaceholder="Phone Number"
+                    />
                   </View>
-
-                  {customerContacts.map((c, idx) => (
-                    <View key={idx} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <TextInput
-                        style={[styles.input, { flex: 1, marginTop: 0 }]}
-                        placeholder="Label (Primary/Office)"
-                        value={c.name}
-                        onChangeText={val => handleContactChange(idx, 'name', val)}
-                      />
-                      <TextInput
-                        style={[styles.input, { flex: 1.2, marginTop: 0 }]}
-                        placeholder="Phone Number"
-                        keyboardType="phone-pad"
-                        value={c.phone}
-                        onChangeText={val => handleContactChange(idx, 'phone', val)}
-                      />
-                      {customerContacts.length > 1 && (
-                        <TouchableOpacity onPress={() => removeContactRow(idx)} style={{ padding: 6 }}>
-                          <Trash2 size={15} color={colors.primary} />
-                        </TouchableOpacity>
-                      )}
-                    </View>
-                  ))}
 
                   <DatePickerField
                     label="Event Start Date *"
@@ -3050,7 +3133,216 @@ const styles = StyleSheet.create({
   footerRow: { flexDirection: 'row', alignItems: 'center' },
   metaText: { fontSize: 11, color: colors.textSecondary, marginLeft: 4 },
   budgetText: { fontSize: 13, fontWeight: '700', color: colors.textPrimary },
-  detailContainer: { flex: 1, backgroundColor: colors.surfaceSubtle },
+  detailContainer: { flex: 1, backgroundColor: '#F8FAFC' },
+  moduleNavBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    backgroundColor: '#FFFFFF',
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9'
+  },
+  moduleBackBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#E2E8F0'
+  },
+  moduleBackText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0F172A'
+  },
+  moduleActiveBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8
+  },
+  moduleActiveBadgeText: {
+    fontSize: 11,
+    fontWeight: '700'
+  },
+  modulesSectionTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#0F172A',
+    letterSpacing: -0.2
+  },
+  modulesGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: MODULE_CARD_GAP
+  },
+  moduleTile: {
+    width: MODULE_CARD_WIDTH,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 14,
+    justifyContent: 'space-between',
+    minHeight: 105,
+    borderWidth: 1,
+    borderColor: '#F1F5F9',
+    shadowColor: '#64748B',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 1
+  },
+  moduleTileTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center'
+  },
+  moduleIconCircle: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    justifyContent: 'center',
+    alignItems: 'center'
+  },
+  moduleTileBottom: {
+    marginTop: 10,
+    gap: 4
+  },
+  moduleTileTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#0F172A'
+  },
+  badgePill: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6
+  },
+  badgePillText: {
+    fontSize: 11,
+    fontWeight: '700'
+  },
+  todoCardModern: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#F1F5F9',
+    shadowColor: '#64748B',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 1
+  },
+  todoHeaderModern: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingBottom: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9'
+  },
+  todoCardTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#0F172A'
+  },
+  todoListInputModern: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 12,
+    color: '#0F172A',
+    backgroundColor: '#F8FAFC'
+  },
+  todoCreateBtnModern: {
+    backgroundColor: colors.primary,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
+    borderRadius: 10
+  },
+  todoEmptyBoxModern: {
+    marginTop: 12,
+    paddingVertical: 16,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: '#E2E8F0',
+    backgroundColor: '#F8FAFC',
+    alignItems: 'center'
+  },
+  todoEmptyHintText: {
+    fontSize: 12,
+    color: '#64748B',
+    textAlign: 'center'
+  },
+  todoListBoxModern: {
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 12,
+    backgroundColor: '#F8FAFC',
+    overflow: 'hidden'
+  },
+  todoListHeaderModern: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    backgroundColor: '#FFFFFF',
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9'
+  },
+  todoItemRowModern: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF'
+  },
+  todoTaskInputModern: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 12,
+    color: '#0F172A',
+    backgroundColor: '#FFFFFF'
+  },
+  detailCardModern: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#F1F5F9',
+    shadowColor: '#64748B',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 1
+  },
   detailHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -3068,36 +3360,6 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     backgroundColor: '#F1F5F9'
   },
-  detailTabBar: {
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: 1,
-    borderBottomColor: '#F1F5F9'
-  },
-  detailTabScroll: {
-    paddingHorizontal: 8
-  },
-  detailTabItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 12,
-    borderBottomWidth: 2,
-    borderBottomColor: 'transparent'
-  },
-  detailTabItemActive: {
-    borderBottomColor: colors.primary
-  },
-  detailTabLabel: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#64748B'
-  },
-  detailTabLabelActive: {
-    color: colors.primary,
-    fontWeight: '800'
-  },
   kpiGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -3108,13 +3370,13 @@ const styles = StyleSheet.create({
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
     borderColor: '#F1F5F9',
-    borderRadius: 12,
-    padding: 12,
-    shadowColor: '#64748B',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.04,
-    shadowRadius: 3,
-    elevation: 1
+    borderRadius: 16,
+    padding: 13,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 8,
+    elevation: 2
   },
   kpiSub: {
     fontSize: 10,

@@ -1,17 +1,4 @@
--- ==============================================================================
--- BACKEND CYBERSECURITY & ESSENTIAL SECURITY HARDENING
--- Run this in your Supabase SQL Editor
--- Includes:
--- 1. Sliding-Window Rate Limiter Engine (Anti-DDoS, Brute-Force & Credential Stuffing)
--- 2. Immutable Append-Only Audit Logging (Anti-Tampering Trigger)
--- 3. Super Admin Immutability & Anti-Lockout Defense Trigger
--- 4. Denial-of-Service (DoS) Protection (Query Timeouts & High-Performance Indexes)
--- 5. Role-Based Access Control (RBAC) & Hardened Row Level Security (RLS)
--- ==============================================================================
 
--- ------------------------------------------------------------------------------
--- 1. RATE LIMITING ENGINE (Token/Window-Bucket in PostgreSQL)
--- ------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.security_rate_limits (
     rate_key TEXT PRIMARY KEY,
     hits INT NOT NULL DEFAULT 1,
@@ -159,10 +146,10 @@ BEGIN
             RAISE EXCEPTION 'SECURITY LOCKOUT PREVENTION: At least one active Super Admin must always exist.';
         END IF;
 
-        -- Non-super-admins cannot promote anyone to SUPER_ADMIN
-        IF NEW.role = 'SUPER_ADMIN' AND (OLD.role != 'SUPER_ADMIN' OR OLD.role IS NULL) THEN
+        -- Non-super-admins (and self-updating users) cannot escalate any role (including ADMIN or SUPER_ADMIN)
+        IF NEW.role IS DISTINCT FROM OLD.role THEN
             IF v_caller_role != 'SUPER_ADMIN' AND auth.uid() IS NOT NULL THEN
-                RAISE EXCEPTION 'ACCESS DENIED: Only a Super Admin can grant Super Admin privileges.';
+                RAISE EXCEPTION 'ACCESS DENIED: Only a Super Admin can modify user roles.';
             END IF;
         END IF;
         RETURN NEW;
@@ -203,12 +190,12 @@ ON public.security_rate_limits FOR ALL
 TO authenticated
 USING (public.is_admin());
 
--- Activity Logs: Append-only for all authenticated operators; SELECT restricted to Super Admin
+-- Activity Logs: Append-only for authenticated operators scoped to own user_id; SELECT restricted to Super Admin
 DROP POLICY IF EXISTS "Authenticated operators can record activity logs" ON public.activity_logs;
 CREATE POLICY "Authenticated operators can record activity logs"
 ON public.activity_logs FOR INSERT
 TO authenticated
-WITH CHECK (true);
+WITH CHECK (auth.uid() = user_id);
 
 DROP POLICY IF EXISTS "Super Admin only can inspect activity logs" ON public.activity_logs;
 CREATE POLICY "Super Admin only can inspect activity logs"
@@ -218,6 +205,24 @@ USING (
     EXISTS (
         SELECT 1 FROM public.profiles
         WHERE id = auth.uid() AND role = 'SUPER_ADMIN'
+    )
+);
+
+-- Profiles UPDATE policy: users can update only their own non-role fields; admins/super admins govern profiles
+DROP POLICY IF EXISTS "Allow admin or owner to update profile" ON public.profiles;
+CREATE POLICY "Allow admin or owner to update profile"
+ON public.profiles FOR UPDATE
+TO authenticated
+USING (public.is_admin() OR auth.uid() = id)
+WITH CHECK (
+    public.is_super_admin()
+    OR (
+        auth.uid() = id
+        AND role = (SELECT p.role FROM public.profiles p WHERE p.id = auth.uid())
+    )
+    OR (
+        public.is_admin()
+        AND role != 'SUPER_ADMIN'
     )
 );
 

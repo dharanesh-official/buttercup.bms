@@ -23,6 +23,7 @@ import {
   serializeEventFeedbackList,
   formatEventFeedbackText,
   getContactList,
+  toSafeTelUri,
   isMissingColumnError,
   calculateServiceMetrics,
   calculateServicesSummary,
@@ -51,7 +52,8 @@ import {
   Square,
   ListTodo,
   MessageSquare,
-  Save
+  Save,
+  ChevronRight
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -1086,7 +1088,7 @@ export const EventDetailsPage: React.FC = () => {
                   {getContactList(event.customer_contacts, 'Primary', event.customer_phone).map((c, idx) => (
                     <a
                       key={idx}
-                      href={`tel:${c.phone}`}
+                      href={toSafeTelUri(c.phone)}
                       className="font-medium text-[#C62828] hover:underline"
                       title={`Click to call ${c.name}`}
                     >
@@ -1129,317 +1131,438 @@ export const EventDetailsPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Internal Module Tabs */}
-      <div className="flex overflow-x-auto border-b border-[#E5E7EB] bg-white rounded-t-sm px-2">
-        {[
-          { key: 'overview', label: '1. Overview', icon: FileText },
-          { key: 'services', label: `2. Services (${services.length})`, icon: Layers },
-          { key: 'expenses', label: `3. Expenses (${expenses.length})`, icon: CreditCard },
-          { key: 'feedback', label: `4. Self-Feedback (${feedbackEntries.length})`, icon: MessageSquare },
-          { key: 'reports', label: '5. Reports & PDF', icon: Download }
-        ].map((tab) => (
-          <button
-            key={tab.key}
-            onClick={() => setActiveTab(tab.key as TabType)}
-            className={`flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium border-b-2 transition-colors ${
-              activeTab === tab.key
-                ? 'border-[#C62828] text-[#C62828] font-semibold'
-                : 'border-transparent text-[#6B7280] hover:text-[#222222]'
-            }`}
-          >
-            <tab.icon className="w-3.5 h-3.5" />
-            <span>{tab.label}</span>
-          </button>
-        ))}
-      </div>
-
-      {/* TAB 1: OVERVIEW */}
-      {activeTab === 'overview' && (
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div className="bg-white p-3 border border-[#E5E7EB] rounded-sm">
-              <span className="text-[10px] uppercase font-semibold text-[#6B7280] block">Agreed Budget</span>
-              <div className="text-lg font-bold text-[#222222] mt-0.5">{formatCurrencyINR(financials.eventBudget)}</div>
-              <span className="text-[10px] text-[#6B7280]">Customer agreed</span>
-            </div>
-            <div className="bg-white p-3 border border-[#E5E7EB] rounded-sm">
-              <span className="text-[10px] uppercase font-semibold text-[#6B7280] block">Estimated Service Selling</span>
-              <div className="text-lg font-bold text-[#222222] mt-0.5">{formatCurrencyINR(financials.totalServiceSelling)}</div>
-              <span className="text-[10px] text-[#6B7280]">Analytical sum</span>
-            </div>
-            <div className="bg-white p-3 border border-[#E5E7EB] rounded-sm">
-              <span className="text-[10px] uppercase font-semibold text-[#6B7280] block">Total Actual Expenses</span>
-              <div className="text-lg font-bold text-[#C62828] mt-0.5">{formatCurrencyINR(financials.totalActualExpenses)}</div>
-              <span className="text-[10px] text-[#6B7280]">Real cash spent</span>
-            </div>
-            <div className="bg-white p-3 border border-[#E5E7EB] rounded-sm">
-              <span className="text-[10px] uppercase font-semibold text-[#6B7280] block">Final Event Profit</span>
-              <div className={`text-lg font-bold mt-0.5 ${financials.finalEventProfit >= 0 ? 'text-emerald-700' : 'text-[#C62828]'}`}>
-                {formatCurrencyINR(financials.finalEventProfit)}
-              </div>
-              <span className="text-[10px] text-[#6B7280]">Budget − Actual Expenses</span>
-            </div>
+      {/* Module Back Bar when viewing a specific module */}
+      {activeTab !== 'overview' && (() => {
+        const metaMap: Record<
+          Exclude<TabType, 'overview'>,
+          { label: string; badgeClass: string; icon: React.ComponentType<{ className?: string }> }
+        > = {
+          services: {
+            label: `Services (${services.length})`,
+            badgeClass: 'bg-blue-50 text-blue-600',
+            icon: Layers
+          },
+          expenses: {
+            label: `Expenses (${expenses.length})`,
+            badgeClass: 'bg-amber-50 text-amber-600',
+            icon: CreditCard
+          },
+          feedback: {
+            label: `Self-Feedback (${feedbackEntries.length})`,
+            badgeClass: 'bg-pink-50 text-pink-600',
+            icon: MessageSquare
+          },
+          reports: {
+            label: 'Reports & PDF',
+            badgeClass: 'bg-emerald-50 text-emerald-600',
+            icon: Download
+          }
+        };
+        const current = metaMap[activeTab];
+        const Icon = current.icon;
+        return (
+          <div className="flex items-center justify-between bg-white border border-slate-100 rounded-2xl px-4 py-2.5 shadow-2xs">
+            <button
+              type="button"
+              onClick={() => setActiveTab('overview')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-900 transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Overview</span>
+            </button>
+            <span
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold ${current.badgeClass}`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{current.label}</span>
+            </span>
           </div>
+        );
+      })()}
 
-          <div className="bg-white p-4 border border-[#E5E7EB] rounded-sm space-y-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[#222222]">Event Details</h3>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs pt-1">
-              <div>
-                <span className="text-[#6B7280] block text-[10px] uppercase">Event Type</span>
-                <span className="font-semibold text-[#222222]">
-                  {event.event_type === 'TICKETED' ? 'Ticketed Event' : 'Corporate Event'}
-                </span>
-              </div>
-              {event.event_type === 'TICKETED' && event.location ? (
-                <div>
-                  <span className="text-[#6B7280] block text-[10px] uppercase">Venue</span>
-                  <span className="font-semibold text-[#222222]">{event.location}</span>
-                </div>
-              ) : null}
-              <div>
-                <span className="text-[#6B7280] block text-[10px] uppercase">Area</span>
-                <span className="font-semibold text-[#222222]">{event.area || '—'}</span>
-              </div>
-              <div>
-                <span className="text-[#6B7280] block text-[10px] uppercase">City</span>
-                <span className="font-semibold text-[#222222]">
-                  {event.city || (event.event_type !== 'TICKETED' ? event.location : '') || '—'}
-                </span>
-              </div>
-              {event.customer_name ? (
-                <div>
-                  <span className="text-[#6B7280] block text-[10px] uppercase">Customer & Phones</span>
-                  <div className="font-semibold text-[#222222]">{event.customer_name}</div>
-                  {getContactList(event.customer_contacts, 'Primary', event.customer_phone).map((c, idx) => (
-                    <div key={idx} className="text-[11px] text-[#6B7280]">
-                      {c.name}:{' '}
-                      <a href={`tel:${c.phone}`} className="text-[#C62828] font-medium hover:underline">
-                        {c.phone}
-                      </a>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              <div>
-                <span className="text-[#6B7280] block text-[10px] uppercase">Status</span>
-                <span className="font-semibold text-[#222222]">{event.status}</span>
-              </div>
-              <div>
-                <span className="text-[#6B7280] block text-[10px] uppercase mb-1">Payment Status</span>
-                <select
-                  value={effectivePaymentStatus}
-                  onChange={(e) =>
-                    updatePaymentStatusMutation.mutate(e.target.value as EventPaymentStatus)
-                  }
-                  disabled={updatePaymentStatusMutation.isPending}
-                  aria-label="Event Payment Status"
-                  className={`px-2.5 py-1 rounded-xs font-semibold text-xs border cursor-pointer focus:outline-none ${
-                    effectivePaymentStatus === 'Completed'
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200'
-                  }`}
-                >
-                  <option value="Pending">Pending</option>
-                  <option value="Completed">Completed</option>
-                </select>
-              </div>
-            </div>
-          </div>
+      {/* DEFAULT OVERVIEW SCREEN: 1st Card = To-Do List, followed by Other Module Cards & Event Details */}
+      {activeTab === 'overview' && (() => {
+        const totalTasks = todoLists.reduce((acc, l) => acc + l.items.length, 0);
+        const doneTasks = todoLists.reduce(
+          (acc, l) => acc + l.items.filter((i) => i.status === 'Completed').length,
+          0
+        );
+        const allTasksDone = totalTasks > 0 && doneTasks === totalTasks;
+        const modules = [
+          {
+            key: 'services' as const,
+            title: 'Services',
+            badge: `${services.length} ${services.length === 1 ? 'Item' : 'Items'}`,
+            icon: Layers,
+            iconBg: 'bg-blue-50',
+            iconText: 'text-blue-600',
+            badgeBg: 'bg-blue-50',
+            badgeText: 'text-blue-600'
+          },
+          {
+            key: 'expenses' as const,
+            title: 'Expenses',
+            badge: `${expenses.length} Logged`,
+            icon: CreditCard,
+            iconBg: 'bg-amber-50',
+            iconText: 'text-amber-600',
+            badgeBg: 'bg-amber-50',
+            badgeText: 'text-amber-600'
+          },
+          {
+            key: 'feedback' as const,
+            title: 'Self-Feedback',
+            badge: `${feedbackEntries.length} Notes`,
+            icon: MessageSquare,
+            iconBg: 'bg-pink-50',
+            iconText: 'text-pink-600',
+            badgeBg: 'bg-pink-50',
+            badgeText: 'text-pink-600'
+          },
+          {
+            key: 'reports' as const,
+            title: 'Reports & PDF',
+            badge: 'P&L Ready',
+            icon: Download,
+            iconBg: 'bg-emerald-50',
+            iconText: 'text-emerald-600',
+            badgeBg: 'bg-emerald-50',
+            badgeText: 'text-emerald-600'
+          }
+        ];
 
-          {/* TO-DO LISTS SECTION */}
-          <div className="bg-white border border-[#E5E7EB] rounded-sm p-4 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-[#E5E7EB] pb-3">
-              <div>
-                <h3 className="text-sm font-bold text-[#222222] flex items-center gap-1.5">
-                  <ListTodo className="w-4 h-4 text-[#C62828]" />
-                  <span>Event To-Do Lists</span>
-                </h3>
-                <p className="text-[11px] text-[#6B7280]">
-                  Create multiple checklists for this event. Click any task to toggle between Pending and Completed.
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                {todoSavedMsg && (
-                  <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-xs">
-                    {todoSavedMsg}
+        return (
+          <div className="space-y-5">
+            {/* 1st Card: Redesigned Event To-Do List Card */}
+            <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-xs space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-100 pb-3.5">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-red-50 text-red-600 flex items-center justify-center shrink-0">
+                    <ListTodo className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">To-Do List</h3>
+                    <p className="text-xs text-slate-500">
+                      Create checklists for this event. Click any task to toggle Pending / Completed.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {todoSavedMsg && (
+                    <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                      {todoSavedMsg}
+                    </span>
+                  )}
+                  <span
+                    className={`text-xs font-bold px-2.5 py-1 rounded-lg ${
+                      allTasksDone ? 'bg-emerald-50 text-emerald-600' : 'bg-red-50 text-red-600'
+                    }`}
+                  >
+                    {doneTasks}/{totalTasks} Done
                   </span>
-                )}
-                <span className="text-[11px] font-semibold text-[#6B7280] bg-[#F9FAFB] border border-[#E5E7EB] px-2.5 py-1 rounded-xs">
-                  {todoLists.length} {todoLists.length === 1 ? 'List' : 'Lists'} ·{' '}
-                  {todoLists.reduce((acc, l) => acc + l.items.filter((i) => i.status === 'Completed').length, 0)}/
-                  {todoLists.reduce((acc, l) => acc + l.items.length, 0)} Done
-                </span>
+                </div>
               </div>
+
+              {todoError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{todoError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleCreateTodoList} className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={newTodoListTitle}
+                  onChange={(e) => setNewTodoListTitle(e.target.value)}
+                  placeholder="New to-do list name (e.g. Stage & Sound Setup, Client Coordination)..."
+                  className="flex-1 px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-[#C62828] focus:bg-white"
+                />
+                <button
+                  type="submit"
+                  disabled={persistTodoListsMutation.isPending}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-[#C62828] hover:bg-[#B71C1C] disabled:opacity-60 text-white text-xs font-semibold rounded-xl transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Create</span>
+                </button>
+              </form>
+
+              {todoLists.length === 0 ? (
+                <div className="py-6 text-center border border-dashed border-slate-200 rounded-xl bg-slate-50">
+                  <ListTodo className="w-7 h-7 mx-auto text-slate-300 mb-1.5" />
+                  <p className="text-xs text-slate-500">
+                    No to-do lists added yet. Create your first list above.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {todoLists.map((list) => {
+                    const completedCount = list.items.filter((i) => i.status === 'Completed').length;
+                    const totalCount = list.items.length;
+                    return (
+                      <div
+                        key={list.id}
+                        className="border border-slate-200 rounded-xl bg-slate-50 flex flex-col justify-between overflow-hidden"
+                      >
+                        <div className="p-3 bg-white border-b border-slate-100 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <h4 className="text-xs font-bold text-slate-900 truncate">{list.title}</h4>
+                            <span className="text-[11px] font-medium text-slate-500">
+                              {completedCount} of {totalCount} completed
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                                totalCount > 0 && completedCount === totalCount
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-amber-50 text-amber-800'
+                              }`}
+                            >
+                              {totalCount > 0 && completedCount === totalCount
+                                ? 'Completed'
+                                : `${completedCount}/${totalCount}`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTodoList(list.id)}
+                              className="p-1 text-slate-400 hover:text-[#C62828] rounded-md transition-colors"
+                              title="Delete to-do list"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="p-3 space-y-2 flex-1">
+                          {list.items.length === 0 ? (
+                            <p className="text-[11px] text-slate-500 italic py-2 text-center">
+                              No tasks in this list yet. Add a task description below.
+                            </p>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {list.items.map((item) => {
+                                const isDone = item.status === 'Completed';
+                                return (
+                                  <div
+                                    key={item.id}
+                                    onClick={() => handleToggleTodoItem(list.id, item.id)}
+                                    role="button"
+                                    tabIndex={0}
+                                    onKeyDown={(ev) => {
+                                      if (ev.key === 'Enter' || ev.key === ' ') {
+                                        ev.preventDefault();
+                                        handleToggleTodoItem(list.id, item.id);
+                                      }
+                                    }}
+                                    className={`w-full text-left flex items-start justify-between gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                                      isDone
+                                        ? 'bg-emerald-50/70 border-emerald-200 hover:bg-emerald-50'
+                                        : 'bg-white border-slate-200 hover:border-[#C62828]/50'
+                                    }`}
+                                  >
+                                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                                      {isDone ? (
+                                        <CheckSquare className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                                      ) : (
+                                        <Square className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                                      )}
+                                      <span
+                                        className={`text-xs break-words leading-snug ${
+                                          isDone ? 'line-through text-slate-500' : 'text-slate-900 font-medium'
+                                        }`}
+                                      >
+                                        {item.description}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
+                                          isDone
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : 'bg-amber-100 text-amber-800'
+                                        }`}
+                                      >
+                                        {item.status}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={(ev) => {
+                                          ev.stopPropagation();
+                                          handleDeleteTodoItem(list.id, item.id);
+                                        }}
+                                        className="p-0.5 text-slate-400 hover:text-[#C62828]"
+                                        title="Remove task"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+
+                        <form
+                          onSubmit={(e) => handleAddTodoTask(e, list.id)}
+                          className="p-2.5 bg-white border-t border-slate-100 flex gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            value={taskInputByListId[list.id] || ''}
+                            onChange={(e) =>
+                              setTaskInputByListId((prev) => ({ ...prev, [list.id]: e.target.value }))
+                            }
+                            placeholder="Add task description..."
+                            className="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-[#C62828]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={persistTodoListsMutation.isPending}
+                            className="px-3 py-1.5 bg-slate-900 hover:bg-black text-white text-[11px] font-semibold rounded-lg transition-colors shrink-0"
+                          >
+                            + Add Task
+                          </button>
+                        </form>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {todoError && (
-              <div className="p-2.5 bg-[#FEF2F2] border border-[#FECACA] text-[#C62828] text-xs rounded-xs flex items-center gap-1.5">
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                <span>{todoError}</span>
-              </div>
-            )}
-
-            {/* Create New To-Do List Form */}
-            <form onSubmit={handleCreateTodoList} className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={newTodoListTitle}
-                onChange={(e) => setNewTodoListTitle(e.target.value)}
-                placeholder="New to-do list name (e.g. Stage & Sound Setup, Client Coordination)..."
-                className="flex-1 px-3 py-1.5 text-xs border border-[#E5E7EB] rounded-sm focus:outline-none focus:border-[#C62828]"
-              />
-              <button
-                type="submit"
-                disabled={persistTodoListsMutation.isPending}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 bg-[#C62828] hover:bg-[#B71C1C] disabled:opacity-60 text-white text-xs font-semibold rounded-sm transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Create To-Do List</span>
-              </button>
-            </form>
-
-            {todoLists.length === 0 ? (
-              <div className="py-6 text-center border border-dashed border-[#E5E7EB] rounded-sm bg-[#F9FAFB]">
-                <ListTodo className="w-7 h-7 mx-auto text-gray-300 mb-1.5" />
-                <p className="text-xs text-[#6B7280]">No to-do lists added yet. Create your first list above.</p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                {todoLists.map((list) => {
-                  const completedCount = list.items.filter((i) => i.status === 'Completed').length;
-                  const totalCount = list.items.length;
+            {/* Other Module Cards Grid (No separate Overview card) */}
+            <div className="space-y-3">
+              <h3 className="text-sm font-bold text-slate-900">Modules</h3>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+                {modules.map((mod) => {
+                  const ModIcon = mod.icon;
                   return (
-                    <div
-                      key={list.id}
-                      className="border border-[#E5E7EB] rounded-sm bg-[#F9FAFB] flex flex-col justify-between"
+                    <button
+                      key={mod.key}
+                      type="button"
+                      onClick={() => setActiveTab(mod.key)}
+                      className="text-left bg-white border border-slate-100 rounded-2xl p-4 shadow-xs hover:shadow-md hover:border-slate-200 transition-all flex flex-col justify-between min-h-[118px] group"
                     >
-                      <div className="p-3 bg-white border-b border-[#E5E7EB] flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <h4 className="text-xs font-bold text-[#222222] truncate">{list.title}</h4>
-                          <span className="text-[10px] font-medium text-[#6B7280]">
-                            {completedCount} of {totalCount} completed
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span
-                            className={`text-[10px] font-bold px-2 py-0.5 rounded-xs ${
-                              totalCount > 0 && completedCount === totalCount
-                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                : 'bg-amber-50 text-amber-800 border border-amber-200'
-                            }`}
-                          >
-                            {totalCount > 0 && completedCount === totalCount ? 'All Completed' : `${completedCount}/${totalCount}`}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteTodoList(list.id)}
-                            className="p-1 text-gray-400 hover:text-[#C62828] rounded-xs transition-colors"
-                            title="Delete to-do list"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="p-3 space-y-2 flex-1">
-                        {list.items.length === 0 ? (
-                          <p className="text-[11px] text-[#6B7280] italic py-2 text-center">
-                            No tasks in this list yet. Add a task description below.
-                          </p>
-                        ) : (
-                          <div className="space-y-1.5">
-                            {list.items.map((item) => {
-                              const isDone = item.status === 'Completed';
-                              return (
-                                <div
-                                  key={item.id}
-                                  onClick={() => handleToggleTodoItem(list.id, item.id)}
-                                  role="button"
-                                  tabIndex={0}
-                                  onKeyDown={(ev) => {
-                                    if (ev.key === 'Enter' || ev.key === ' ') {
-                                      ev.preventDefault();
-                                      handleToggleTodoItem(list.id, item.id);
-                                    }
-                                  }}
-                                  className={`w-full text-left flex items-start justify-between gap-2.5 p-2 rounded-xs border cursor-pointer transition-colors ${
-                                    isDone
-                                      ? 'bg-emerald-50/70 border-emerald-200 hover:bg-emerald-50'
-                                      : 'bg-white border-[#E5E7EB] hover:border-[#C62828]/50'
-                                  }`}
-                                >
-                                  <div className="flex items-start gap-2 min-w-0 flex-1">
-                                    {isDone ? (
-                                      <CheckSquare className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-                                    ) : (
-                                      <Square className="w-4 h-4 text-[#9CA3AF] shrink-0 mt-0.5" />
-                                    )}
-                                    <span
-                                      className={`text-xs break-words leading-snug ${
-                                        isDone ? 'line-through text-[#6B7280]' : 'text-[#222222] font-medium'
-                                      }`}
-                                    >
-                                      {item.description}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    <span
-                                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded-xs ${
-                                        isDone
-                                          ? 'bg-emerald-100 text-emerald-800'
-                                          : 'bg-amber-100 text-amber-800'
-                                      }`}
-                                    >
-                                      {item.status}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={(ev) => {
-                                        ev.stopPropagation();
-                                        handleDeleteTodoItem(list.id, item.id);
-                                      }}
-                                      className="p-0.5 text-gray-400 hover:text-[#C62828]"
-                                      title="Remove task"
-                                    >
-                                      <X className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      <form
-                        onSubmit={(e) => handleAddTodoTask(e, list.id)}
-                        className="p-2.5 bg-white border-t border-[#E5E7EB] flex gap-1.5"
-                      >
-                        <input
-                          type="text"
-                          value={taskInputByListId[list.id] || ''}
-                          onChange={(e) =>
-                            setTaskInputByListId((prev) => ({ ...prev, [list.id]: e.target.value }))
-                          }
-                          placeholder="Add task description..."
-                          className="flex-1 px-2.5 py-1 text-xs border border-[#E5E7EB] rounded-xs focus:outline-none focus:border-[#C62828]"
-                        />
-                        <button
-                          type="submit"
-                          disabled={persistTodoListsMutation.isPending}
-                          className="px-2.5 py-1 bg-[#222222] hover:bg-black text-white text-[11px] font-semibold rounded-xs transition-colors shrink-0"
+                      <div className="flex items-center justify-between w-full">
+                        <div
+                          className={`w-10 h-10 rounded-xl ${mod.iconBg} ${mod.iconText} flex items-center justify-center`}
                         >
-                          + Add Task
-                        </button>
-                      </form>
-                    </div>
+                          <ModIcon className="w-5 h-5" />
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-slate-500 transition-colors" />
+                      </div>
+
+                      <div className="mt-3 space-y-1.5">
+                        <div className="text-sm font-bold text-slate-900 truncate">{mod.title}</div>
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold ${mod.badgeBg} ${mod.badgeText}`}
+                        >
+                          {mod.badge}
+                        </span>
+                      </div>
+                    </button>
                   );
                 })}
               </div>
-            )}
+            </div>
+
+            {/* Financial KPI Summary Cards */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="bg-white p-4 border border-slate-100 rounded-2xl shadow-xs">
+                <span className="text-[10px] uppercase font-semibold text-slate-500 block">Agreed Budget</span>
+                <div className="text-lg font-bold text-slate-900 mt-1">{formatCurrencyINR(financials.eventBudget)}</div>
+                <span className="text-[10px] text-slate-500">Customer agreed</span>
+              </div>
+              <div className="bg-white p-4 border border-slate-100 rounded-2xl shadow-xs">
+                <span className="text-[10px] uppercase font-semibold text-slate-500 block">Estimated Service Selling</span>
+                <div className="text-lg font-bold text-slate-900 mt-1">{formatCurrencyINR(financials.totalServiceSelling)}</div>
+                <span className="text-[10px] text-slate-500">Analytical sum</span>
+              </div>
+              <div className="bg-white p-4 border border-slate-100 rounded-2xl shadow-xs">
+                <span className="text-[10px] uppercase font-semibold text-slate-500 block">Total Actual Expenses</span>
+                <div className="text-lg font-bold text-[#C62828] mt-1">{formatCurrencyINR(financials.totalActualExpenses)}</div>
+                <span className="text-[10px] text-slate-500">Real cash spent</span>
+              </div>
+              <div className="bg-white p-4 border border-slate-100 rounded-2xl shadow-xs">
+                <span className="text-[10px] uppercase font-semibold text-slate-500 block">Final Event Profit</span>
+                <div className={`text-lg font-bold mt-1 ${financials.finalEventProfit >= 0 ? 'text-emerald-700' : 'text-[#C62828]'}`}>
+                  {formatCurrencyINR(financials.finalEventProfit)}
+                </div>
+                <span className="text-[10px] text-slate-500">Budget − Actual Expenses</span>
+              </div>
+            </div>
+
+            {/* Event Information Card */}
+            <div className="bg-white p-5 border border-slate-100 rounded-2xl shadow-xs space-y-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">Event Details</h3>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs pt-1">
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase">Event Type</span>
+                  <span className="font-semibold text-slate-900">
+                    {event.event_type === 'TICKETED' ? 'Ticketed Event' : 'Corporate Event'}
+                  </span>
+                </div>
+                {event.event_type === 'TICKETED' && event.location ? (
+                  <div>
+                    <span className="text-slate-500 block text-[10px] uppercase">Venue</span>
+                    <span className="font-semibold text-slate-900">{event.location}</span>
+                  </div>
+                ) : null}
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase">Area</span>
+                  <span className="font-semibold text-slate-900">{event.area || '—'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase">City</span>
+                  <span className="font-semibold text-slate-900">
+                    {event.city || (event.event_type !== 'TICKETED' ? event.location : '') || '—'}
+                  </span>
+                </div>
+                {event.customer_name ? (
+                  <div>
+                    <span className="text-slate-500 block text-[10px] uppercase">Customer & Phones</span>
+                    <div className="font-semibold text-slate-900">{event.customer_name}</div>
+                    {getContactList(event.customer_contacts, 'Primary', event.customer_phone).map((c, idx) => (
+                      <div key={idx} className="text-[11px] text-slate-500">
+                        {c.name}:{' '}
+                        <a href={toSafeTelUri(c.phone)} className="text-[#C62828] font-medium hover:underline">
+                          {c.phone}
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase">Status</span>
+                  <span className="font-semibold text-slate-900">{event.status}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px] uppercase mb-1">Payment Status</span>
+                  <select
+                    value={effectivePaymentStatus}
+                    onChange={(e) =>
+                      updatePaymentStatusMutation.mutate(e.target.value as EventPaymentStatus)
+                    }
+                    disabled={updatePaymentStatusMutation.isPending}
+                    aria-label="Event Payment Status"
+                    className={`px-2.5 py-1 rounded-lg font-semibold text-xs border cursor-pointer focus:outline-none ${
+                      effectivePaymentStatus === 'Completed'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                    }`}
+                  >
+                    <option value="Pending">Pending</option>
+                    <option value="Completed">Completed</option>
+                  </select>
+                </div>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB 2: SERVICES */}
       {activeTab === 'services' && (

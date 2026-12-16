@@ -1,6 +1,17 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { DriveUploadKindSchema, sanitizeDriveFileName } from '../../packages/shared/src/validations/drive';
+import {
+  ALLOWED_INVOICE_MIMES,
+  ALLOWED_VENUE_PHOTO_MIMES,
+  DriveUploadKindSchema,
+  sanitizeDriveFileName
+} from '../../packages/shared/src/validations/drive';
 import { getQueryParams, handlePreflight, sendError, setCorsHeaders } from '../_lib/http';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_SERVE_MIMES = new Set<string>([
+  ...ALLOWED_VENUE_PHOTO_MIMES,
+  ...ALLOWED_INVOICE_MIMES
+]);
 import { verifyViewToken } from '../_lib/cryptoTokens';
 import {
   isAdminRole,
@@ -49,6 +60,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         return sendError(res, 400, 'Missing file kind or identifier.');
       }
       kind = kindRes.data;
+      if (!UUID_REGEX.test(rawId)) {
+        return sendError(res, 400, 'Invalid file identifier format.');
+      }
       recordId = rawId;
       userId = caller.id;
       userEmail = caller.email;
@@ -90,9 +104,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return sendError(res, 404, 'Requested file not found.');
     }
 
-    // Re-check role for signed tokens if file was soft-deleted after token issuance
-    if (record.deleted_at) {
-      if (viaSignedToken && userId) {
+    // Re-check current RBAC role when serving via signed URL for invoices or deleted records
+    if (viaSignedToken && (kind === 'INVOICE' || record.deleted_at)) {
+      if (userId) {
         const profResp = await supabaseServiceFetch(
           `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role&limit=1`
         );
@@ -102,9 +116,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         const role = String(profRows?.[0]?.role || '').toUpperCase();
         userIsAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
       }
-      if (!userIsAdmin) {
+      if (kind === 'INVOICE' && !userIsAdmin) {
+        return sendError(res, 403, 'Access denied. Only Admin and Super Admin can access invoices.');
+      }
+      if (record.deleted_at && !userIsAdmin) {
         return sendError(res, 404, 'File is no longer available.');
       }
+    } else if (record.deleted_at && !userIsAdmin) {
+      return sendError(res, 404, 'File is no longer available.');
     }
 
     const driveResp = await downloadDriveFileMedia(record.drive_file_id);
@@ -133,14 +152,22 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       });
     }
 
+    const isAllowedMime = SAFE_SERVE_MIMES.has(String(record.mime_type || '').toLowerCase());
+    const effectiveMime = isAllowedMime ? record.mime_type : 'application/octet-stream';
+    const effectiveDisposition = !isAllowedMime || downloadFlag ? 'attachment' : 'inline';
+
     setCorsHeaders(res);
     res.statusCode = 200;
-    res.setHeader('Content-Type', record.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Type', effectiveMime);
     res.setHeader('Content-Length', String(bytes.length));
-    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader(
+      'Cache-Control',
+      kind === 'INVOICE' ? 'private, no-store' : 'private, max-age=300'
+    );
+    res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader(
       'Content-Disposition',
-      `${downloadFlag ? 'attachment' : 'inline'}; filename="${safeDownloadName}"`
+      `${effectiveDisposition}; filename="${safeDownloadName}"`
     );
     res.end(bytes);
   } catch {

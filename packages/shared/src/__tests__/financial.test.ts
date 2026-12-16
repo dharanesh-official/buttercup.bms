@@ -23,6 +23,11 @@ import {
   getHolidaysInMonth,
   getMuhurthamsInMonth,
   getContactList,
+  splitPhoneCountryAndNumber,
+  formatPhoneWithCountryCode,
+  normalizePhoneWithDefaultCountryCode,
+  hasPhoneDigits,
+  toSafeTelUri,
   FinanceTransactionSchema,
   PAYMENT_CHECK_MESSAGES,
   calculateServiceMetrics,
@@ -383,4 +388,48 @@ test('BCE Finance Separate Bank & Cash Transactions and Balances', () => {
   assert.equal(summary.cashBalance, 31500);
 
   assert.equal(summary.openingBalance, 120000);
+});
+
+test('Phone Helpers Default to +91 (India) and Validate Digit Length', () => {
+  assert.deepEqual(splitPhoneCountryAndNumber(''), { countryCode: '+91', number: '' });
+  assert.deepEqual(splitPhoneCountryAndNumber('9842712345'), { countryCode: '+91', number: '9842712345' });
+  assert.deepEqual(splitPhoneCountryAndNumber('09842712345'), { countryCode: '+91', number: '9842712345' });
+  assert.deepEqual(splitPhoneCountryAndNumber('+91 98427 12345'), { countryCode: '+91', number: '9842712345' });
+  assert.deepEqual(splitPhoneCountryAndNumber('+1 4155551234'), { countryCode: '+1', number: '4155551234' });
+
+  assert.equal(normalizePhoneWithDefaultCountryCode('9842712345'), '+91 9842712345');
+  assert.equal(formatPhoneWithCountryCode('+91', '9842712345'), '+91 9842712345');
+  assert.equal(hasPhoneDigits('+91 '), false);
+  assert.equal(hasPhoneDigits('+91 9842712345'), true);
+
+  const validArtist = ArtistSchema.safeParse({
+    category: 'SINGER',
+    name: 'Kiran',
+    contacts: [{ name: 'Primary', phone: '+91 9842712345' }],
+    cost: 12000,
+    city: 'Chennai'
+  });
+  assert.equal(validArtist.success, true);
+
+  // Prefix without enough local digits must fail validation
+  const tooShortWithPrefix = ArtistSchema.safeParse({
+    category: 'SINGER',
+    name: 'Kiran',
+    contacts: [{ name: 'Primary', phone: '+91 1234' }],
+    cost: 12000,
+    city: 'Chennai'
+  });
+  assert.equal(tooShortWithPrefix.success, false);
+
+  // Safe tel URI sanitization & VenueSchema photo_url scheme defense
+  assert.equal(toSafeTelUri('+91 98427-12345;ussd=1'), 'tel:+9198427123451');
+  const badPhotoUrlVenue = VenueSchema.safeParse({
+    name: 'Test Hall',
+    contacts: [{ name: 'Primary', phone: '+91 9842712345' }],
+    capacity: 200,
+    cost: 10000,
+    city: 'Chennai',
+    photo_url: 'javascript:alert(1)'
+  });
+  assert.equal(badPhotoUrlVenue.success, false);
 });

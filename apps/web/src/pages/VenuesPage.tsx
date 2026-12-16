@@ -11,7 +11,9 @@ import {
   isMissingColumnError,
   normalizeCity,
   mergeCityNames,
-  formatCurrencyINR
+  formatCurrencyINR,
+  hasPhoneDigits,
+  toSafeTelUri
 } from '@buttercup/shared';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -28,6 +30,7 @@ import {
 import { formatFriendlyError } from '../lib/security';
 import { saveCityName, useSavedCities } from '../lib/cities';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
+import { PhoneContactsField } from '../components/PhoneContactsField';
 import {
   Search,
   Plus,
@@ -149,23 +152,11 @@ export const VenuesPage: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
-    setContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
-  };
-
-  const addContactRow = () => {
-    setContacts((prev) => [...prev, { name: '', phone: '' }]);
-  };
-
-  const removeContactRow = (index: number) => {
-    setContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
-  };
-
   const saveMutation = useMutation({
     mutationFn: async () => {
       const cleanedContacts = contacts
-        .map((c) => ({ name: c.name.trim(), phone: c.phone.trim() }))
-        .filter((c) => c.name || c.phone);
+        .map((c) => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
+        .filter((c) => hasPhoneDigits(c.phone));
 
       const validated = VenueSchema.parse({
         name,
@@ -617,7 +608,7 @@ export const VenuesPage: React.FC = () => {
                           </span>
                         </div>
                         <a
-                          href={`tel:${c.phone}`}
+                          href={toSafeTelUri(c.phone)}
                           className="font-medium text-[#C62828] hover:underline focus:outline-none flex items-center gap-1 shrink-0"
                           title={`Call ${c.name}`}
                         >
@@ -747,60 +738,14 @@ export const VenuesPage: React.FC = () => {
               </div>
 
               {/* Multiple Labeled Phone Numbers */}
-              <div className="space-y-2 bg-[#F8FAFC] p-3 border border-[#E5E7EB] rounded-sm">
-                <div className="flex items-center justify-between">
-                  <label className="block text-xs font-semibold text-[#222222]">
-                    Contact Persons & Phone Numbers *
-                  </label>
-                  <button
-                    type="button"
-                    onClick={addContactRow}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C62828] hover:underline"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Phone Number</span>
-                  </button>
-                </div>
-
-                <div className="space-y-2">
-                  {contacts.map((contact, idx) => (
-                    <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                      <div className="col-span-5">
-                        <input
-                          type="text"
-                          required
-                          value={contact.name}
-                          onChange={(e) => handleContactChange(idx, 'name', e.target.value)}
-                          placeholder="Label (e.g. Primary, Office, Manager)"
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                        />
-                      </div>
-                      <div className={contacts.length > 1 ? 'col-span-6' : 'col-span-7'}>
-                        <input
-                          type="tel"
-                          required
-                          value={contact.phone}
-                          onChange={(e) => handleContactChange(idx, 'phone', e.target.value)}
-                          placeholder="Phone (e.g. 9842712345)"
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                        />
-                      </div>
-                      {contacts.length > 1 && (
-                        <div className="col-span-1 flex justify-end">
-                          <button
-                            type="button"
-                            onClick={() => removeContactRow(idx)}
-                            className="p-1 text-gray-400 hover:text-[#C62828]"
-                            title="Remove contact"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <PhoneContactsField
+                label="Contact Persons & Phone Numbers *"
+                contacts={contacts}
+                onChange={setContacts}
+                addLabel="Add Phone Number"
+                labelPlaceholder="Label (e.g. Primary, Office, Manager)"
+                numberPlaceholder="9842712345"
+              />
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
@@ -1183,7 +1128,7 @@ export const VenuesPage: React.FC = () => {
                 {getContactList(lightboxVenue.contacts, lightboxVenue.contact_person, lightboxVenue.mobile_number).map((c, idx) => (
                   <a
                     key={idx}
-                    href={`tel:${c.phone}`}
+                    href={toSafeTelUri(c.phone)}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#C62828] text-white rounded-sm font-semibold text-xs hover:bg-[#B71C1C] transition-colors"
                   >
                     <Phone className="w-3 h-3" />

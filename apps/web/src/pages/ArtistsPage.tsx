@@ -11,11 +11,14 @@ import {
   normalizeCategory,
   normalizeCity,
   mergeCityNames,
-  formatCurrencyINR
+  formatCurrencyINR,
+  hasPhoneDigits,
+  toSafeTelUri
 } from '@buttercup/shared';
 import { formatFriendlyError } from '../lib/security';
 import { saveCityName, useSavedCities } from '../lib/cities';
 import { CityAutocompleteInput } from '../components/CityAutocompleteInput';
+import { PhoneContactsField } from '../components/PhoneContactsField';
 import { Search, Plus, Trash2, Edit2, AlertCircle, Filter, X } from 'lucide-react';
 
 export const ArtistsPage: React.FC = () => {
@@ -108,24 +111,12 @@ export const ArtistsPage: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const handleContactChange = (index: number, field: 'name' | 'phone', val: string) => {
-    setContacts((prev) => prev.map((c, i) => (i === index ? { ...c, [field]: val } : c)));
-  };
-
-  const addContactRow = () => {
-    setContacts((prev) => [...prev, { name: '', phone: '' }]);
-  };
-
-  const removeContactRow = (index: number) => {
-    setContacts((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
-  };
-
   const saveMutation = useMutation({
     mutationFn: async () => {
       const cleanCategory = normalizeCategory(formCategory);
       const cleanedContacts = contacts
         .map((c) => ({ name: c.name.trim() || 'Primary', phone: c.phone.trim() }))
-        .filter((c) => c.phone.length > 0);
+        .filter((c) => hasPhoneDigits(c.phone));
 
       // Validate inputs with Zod
       const validated = ArtistSchema.parse({
@@ -366,7 +357,7 @@ export const ArtistsPage: React.FC = () => {
                         <div key={idx} className="flex items-center gap-1.5">
                           <span className="text-[10px] text-[#6B7280] font-medium">{c.name}:</span>
                           <a
-                            href={`tel:${c.phone}`}
+                            href={toSafeTelUri(c.phone)}
                             className="text-[#C62828] hover:underline font-medium inline-flex items-center gap-1"
                             title={`Click to call ${c.name}`}
                           >
@@ -517,60 +508,14 @@ export const ArtistsPage: React.FC = () => {
               </div>
 
               {/* 3. Multiple Contact Numbers with Labels */}
-              <div className="space-y-2 bg-[#F8FAFC] p-2.5 border border-[#E5E7EB] rounded-sm">
-                <div className="flex items-center justify-between">
-                  <label className="block text-xs font-semibold text-[#222222]">
-                    Contact Numbers *
-                  </label>
-                  <button
-                    type="button"
-                    onClick={addContactRow}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C62828] hover:underline"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Number</span>
-                  </button>
-                </div>
-
-                <div className="space-y-2">
-                  {contacts.map((c, idx) => (
-                    <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                      <div className="col-span-5">
-                        <input
-                          type="text"
-                          required
-                          value={c.name}
-                          onChange={(e) => handleContactChange(idx, 'name', e.target.value)}
-                          placeholder="Label (e.g. Primary, Office)"
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                        />
-                      </div>
-                      <div className={contacts.length > 1 ? 'col-span-6' : 'col-span-7'}>
-                        <input
-                          type="tel"
-                          required
-                          value={c.phone}
-                          onChange={(e) => handleContactChange(idx, 'phone', e.target.value)}
-                          placeholder="9876543210"
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#E5E7EB] text-xs rounded-sm focus:outline-none focus:border-[#C62828]"
-                        />
-                      </div>
-                      {contacts.length > 1 && (
-                        <div className="col-span-1 flex justify-end">
-                          <button
-                            type="button"
-                            onClick={() => removeContactRow(idx)}
-                            className="p-1 text-gray-400 hover:text-[#C62828]"
-                            title="Remove contact"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <PhoneContactsField
+                label="Contact Numbers *"
+                contacts={contacts}
+                onChange={setContacts}
+                addLabel="Add Number"
+                labelPlaceholder="Label (e.g. Primary, Office)"
+                numberPlaceholder="9876543210"
+              />
 
               <div>
                 <label className="block text-xs font-medium text-[#222222] mb-1">
