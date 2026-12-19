@@ -4,8 +4,9 @@ import { supabase, logUserActivity, isLiveSupabase, localStore } from '../lib/su
 import { useAuth } from '../context/AuthContext';
 import { Profile, CreateUserSchema } from '@buttercup/shared';
 import { formatFriendlyError } from '../lib/security';
-import { ShieldCheck, UserPlus, Trash2, AlertCircle, X, ShieldAlert } from 'lucide-react';
+import { ShieldCheck, UserPlus, Trash2, AlertCircle, X, ShieldAlert, Database, RefreshCw, CheckCircle2, Lock } from 'lucide-react';
 import { Navigate } from 'react-router-dom';
+import { fetchBackupStatus, triggerManualBackup } from '../lib/backupClient';
 
 export const UserManagementPage: React.FC = () => {
   const { isSuperAdmin, isAdmin } = useAuth();
@@ -18,6 +19,37 @@ export const UserManagementPage: React.FC = () => {
   const [role, setRole] = useState<'ADMIN' | 'STAFF'>('STAFF');
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteConfirmUser, setDeleteConfirmUser] = useState<Profile | null>(null);
+  const [backupFeedback, setBackupFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const {
+    data: backupStatus,
+    isFetching: isBackupStatusLoading,
+    refetch: refetchBackupStatus
+  } = useQuery({
+    queryKey: ['super-admin-backup-status'],
+    queryFn: fetchBackupStatus,
+    enabled: isAdmin && isSuperAdmin && isLiveSupabase,
+    retry: false
+  });
+
+  const triggerBackupMutation = useMutation({
+    mutationFn: async () => {
+      if (!isLiveSupabase) {
+        throw new Error('Manual GitHub backup trigger requires live Supabase mode.');
+      }
+      return triggerManualBackup();
+    },
+    onSuccess: (result) => {
+      setBackupFeedback({ type: 'success', text: result.message });
+      queryClient.invalidateQueries({ queryKey: ['activity-logs'] });
+      setTimeout(() => {
+        refetchBackupStatus();
+      }, 2500);
+    },
+    onError: (err: any) => {
+      setBackupFeedback({ type: 'error', text: formatFriendlyError(err) });
+    }
+  });
 
   // If non-admin tries to view, strictly protect the route
   if (!isAdmin) {
@@ -247,6 +279,95 @@ export const UserManagementPage: React.FC = () => {
           </table>
         </div>
       </div>
+
+      {/* Encrypted Backup Vault - STRICTLY SUPER ADMIN ONLY */}
+      {isSuperAdmin && (
+        <div className="bg-white border border-[#E5E7EB] rounded-sm p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-[#C62828]" />
+                <h2 className="text-xs font-bold uppercase tracking-wider text-[#222222]">
+                  Encrypted Daily Backup Vault (AES-256)
+                </h2>
+                <span className="inline-flex items-center gap-1 text-[10px] text-purple-700 bg-purple-50 px-2 py-0.5 rounded-xs border border-purple-200 font-semibold">
+                  <Lock className="w-2.5 h-2.5" />
+                  Super Admin Only
+                </span>
+              </div>
+              <p className="text-[11px] text-[#6B7280]">
+                Automated incremental backup runs daily at 11:59 PM IST into your private Git repository (Venues, Artists, Events, BCE Finance, Feedback, Tasks, Users &amp; Audit Logs — excluding Drive photos/PDF binaries). Triggering manually runs in the background without interrupting users.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => refetchBackupStatus()}
+                disabled={!isLiveSupabase || isBackupStatusLoading}
+                className="px-2.5 py-1.5 text-xs font-medium border border-[#E5E7EB] text-[#4B5563] rounded-sm hover:bg-gray-50 disabled:opacity-50 inline-flex items-center gap-1.5"
+                title="Refresh backup workflow status"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isBackupStatusLoading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBackupFeedback(null);
+                  triggerBackupMutation.mutate();
+                }}
+                disabled={!isLiveSupabase || triggerBackupMutation.isPending}
+                className="px-3 py-1.5 bg-[#C62828] text-white text-xs font-semibold rounded-sm hover:bg-[#B71C1C] disabled:opacity-50 inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Database className="w-3.5 h-3.5" />
+                {triggerBackupMutation.isPending ? 'Starting...' : 'Backup Now'}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#4B5563] bg-[#F8F8F8] border border-[#E5E7EB] rounded-sm px-3 py-2">
+            <span>
+              <strong className="text-[#222222]">Latest Run:</strong>{' '}
+              {!isLiveSupabase
+                ? 'Offline Demo Mode'
+                : backupStatus?.latestRun
+                  ? `${backupStatus.latestRun.status || 'unknown'}${
+                      backupStatus.latestRun.conclusion ? ` (${backupStatus.latestRun.conclusion})` : ''
+                    } — ${
+                      backupStatus.latestRun.createdAt
+                        ? new Date(backupStatus.latestRun.createdAt).toLocaleString()
+                        : ''
+                    }`
+                  : backupStatus?.configured === false
+                    ? 'Awaiting GITHUB_ACTIONS_TOKEN setup on Vercel'
+                    : 'No runs recorded yet'}
+            </span>
+            {backupStatus?.repo && (
+              <span className="font-mono text-[10px] text-[#6B7280]">
+                Workflow Repo: {backupStatus.repo}
+              </span>
+            )}
+          </div>
+
+          {backupFeedback && (
+            <div
+              className={`p-2.5 text-xs rounded-sm flex items-center gap-2 border ${
+                backupFeedback.type === 'success'
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-red-50 text-[#C62828] border-red-200'
+              }`}
+            >
+              {backupFeedback.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{backupFeedback.text}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Activity Logs Audit Trail - STRICTLY SUPER ADMIN ONLY */}
       {isSuperAdmin && (

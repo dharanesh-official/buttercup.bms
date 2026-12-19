@@ -10,7 +10,10 @@
     "dev:web": "npm --workspace=apps/web run dev",
     "build:web": "npm --workspace=apps/web run build",
     "start:mobile": "npm --workspace=apps/mobile start",
-    "test": "npm --workspace=packages/shared run test"
+    "test": "npm --workspace=packages/shared run test",
+    "test:backup": "node --test scripts/backup/backup.test.mjs",
+    "backup:run": "node scripts/backup/backup.mjs",
+    "backup:restore": "node scripts/backup/restore.mjs"
   },
   "devDependencies": {
     "@expo/ngrok": "^4.1.3",

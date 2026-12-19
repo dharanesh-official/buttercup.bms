@@ -35,7 +35,7 @@ WITH CHECK (
   public.is_super_admin()
   OR (
     auth.uid() = id
-    AND role = (SELECT p.role FROM public.profiles p WHERE p.id = auth.uid())
+    AND role = public.get_my_role()
   )
   OR (
     public.is_admin()

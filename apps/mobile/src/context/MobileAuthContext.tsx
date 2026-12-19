@@ -73,12 +73,38 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [isLoading, setIsLoading] = useState(true);
   const manualSignOutRef = useRef(false);
 
-  const buildFallbackProfile = (userId: string, userEmail?: string, metadataName?: string): Profile => {
+  const normalizeRole = (rawRole?: string | null): Profile['role'] => {
+    const upper = String(rawRole || '').trim().toUpperCase();
+    if (upper === 'SUPER_ADMIN') return 'SUPER_ADMIN';
+    if (upper === 'ADMIN') return 'ADMIN';
+    return 'STAFF';
+  };
+
+  const resolveRoleViaServerRpc = async (): Promise<Profile['role']> => {
+    try {
+      const [{ data: isSuper }, { data: isAdm }] = await Promise.all([
+        supabase.rpc('is_super_admin'),
+        supabase.rpc('is_admin')
+      ]);
+      if (isSuper === true) return 'SUPER_ADMIN';
+      if (isAdm === true) return 'ADMIN';
+    } catch (rpcErr) {
+      console.warn('Error checking role via server RPC:', rpcErr);
+    }
+    return 'STAFF';
+  };
+
+  const buildFallbackProfile = (
+    userId: string,
+    userEmail?: string,
+    metadataName?: string,
+    role: Profile['role'] = 'STAFF'
+  ): Profile => {
     return {
       id: userId,
       email: userEmail || '',
       full_name: metadataName || userEmail?.split('@')[0] || 'Staff User',
-      role: 'STAFF',
+      role,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString()
     };
@@ -111,16 +137,25 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         console.warn('Error fetching profile from Supabase:', error);
       }
 
-      const resolvedProfile = data
-        ? (data as Profile)
-        : buildFallbackProfile(authUser.id, userEmail, metadataName);
+      let resolvedProfile: Profile;
+      if (data && !error) {
+        const typed = data as Profile;
+        resolvedProfile = {
+          ...typed,
+          role: normalizeRole(typed.role)
+        };
+      } else {
+        const rpcRole = isLiveSupabase ? await resolveRoleViaServerRpc() : 'STAFF';
+        resolvedProfile = buildFallbackProfile(authUser.id, userEmail, metadataName, rpcRole);
+      }
 
       setProfile(resolvedProfile);
       await writePersistedUser({ user: authUser, profile: resolvedProfile });
       return resolvedProfile;
     } catch (err) {
       console.error('Failed to load profile:', err);
-      const fallback = buildFallbackProfile(authUser.id, userEmail, metadataName);
+      const rpcRole = isLiveSupabase ? await resolveRoleViaServerRpc() : 'STAFF';
+      const fallback = buildFallbackProfile(authUser.id, userEmail, metadataName, rpcRole);
       setProfile(fallback);
       await writePersistedUser({ user: authUser, profile: fallback });
       return fallback;
@@ -286,10 +321,10 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setIsLoading(false);
   };
 
-  const isSuperAdmin = profile?.role === 'SUPER_ADMIN';
-  const isAdmin = isSuperAdmin || profile?.role === 'ADMIN';
-  const isStaff =
-    profile?.role === 'STAFF' || profile?.role === 'NORMAL_USER' || (!isSuperAdmin && !isAdmin);
+  const normalizedRole = normalizeRole(profile?.role);
+  const isSuperAdmin = normalizedRole === 'SUPER_ADMIN';
+  const isAdmin = isSuperAdmin || normalizedRole === 'ADMIN';
+  const isStaff = !isSuperAdmin && !isAdmin;
 
   return (
     <MobileAuthContext.Provider

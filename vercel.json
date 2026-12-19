@@ -5,6 +5,9 @@
   "functions": {
     "api/drive/*.ts": {
       "maxDuration": 30
+    },
+    "api/backup/*.ts": {
+      "maxDuration": 30
     }
   },
   "headers": [

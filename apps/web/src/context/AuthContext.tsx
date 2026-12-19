@@ -55,7 +55,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setSession(session);
       setUser(session?.user ?? null);
       if (session?.user) {
-        fetchProfile(session.user.id).finally(() => setIsLoading(false));
+        fetchProfile(session.user.id, session.user).finally(() => setIsLoading(false));
       } else {
         setIsLoading(false);
       }
@@ -68,7 +68,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.setItem(WEB_LAST_ACTIVITY_KEY, String(Date.now()));
       }
       if (session?.user) {
-        fetchProfile(session.user.id).finally(() => setIsLoading(false));
+        fetchProfile(session.user.id, session.user).finally(() => setIsLoading(false));
       } else if (isLiveSupabase || !localStorage.getItem('buttercup_demo_profile')) {
         setProfile(null);
         setIsLoading(false);
@@ -148,28 +148,69 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [user]);
 
-  const fetchProfile = async (userId: string) => {
+  const normalizeRole = (rawRole?: string | null): Profile['role'] => {
+    const upper = String(rawRole || '').trim().toUpperCase();
+    if (upper === 'SUPER_ADMIN') return 'SUPER_ADMIN';
+    if (upper === 'ADMIN') return 'ADMIN';
+    return 'STAFF';
+  };
+
+  const resolveRoleViaServerRpc = async (): Promise<Profile['role']> => {
+    try {
+      const [{ data: isSuper }, { data: isAdm }] = await Promise.all([
+        supabase.rpc('is_super_admin'),
+        supabase.rpc('is_admin')
+      ]);
+      if (isSuper === true) return 'SUPER_ADMIN';
+      if (isAdm === true) return 'ADMIN';
+    } catch (rpcErr) {
+      console.warn('Error checking role via server RPC:', rpcErr);
+    }
+    return 'STAFF';
+  };
+
+  const fetchProfile = async (userId: string, authUser?: User | null) => {
+    const resolvedUser = authUser ?? user;
     try {
       const { data, error } = await supabase
         .from('profiles')
         .select('*')
         .eq('id', userId)
-        .single();
+        .maybeSingle();
+
+      if (data && !error) {
+        const typed = data as Profile;
+        setProfile({
+          ...typed,
+          role: normalizeRole(typed.role)
+        });
+        return;
+      }
 
       if (error) {
-        setProfile({
-          id: userId,
-          email: user?.email || '',
-          full_name: user?.user_metadata?.full_name || 'Authorized User',
-          role: 'STAFF',
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString()
-        });
-      } else {
-        setProfile(data as Profile);
+        console.warn('Error fetching profile from Supabase:', error);
       }
+
+      const rpcRole = await resolveRoleViaServerRpc();
+      setProfile({
+        id: userId,
+        email: resolvedUser?.email || '',
+        full_name: resolvedUser?.user_metadata?.full_name || 'Authorized User',
+        role: rpcRole,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      });
     } catch (err) {
       console.error('Error fetching profile:', err);
+      const rpcRole = await resolveRoleViaServerRpc();
+      setProfile({
+        id: userId,
+        email: resolvedUser?.email || '',
+        full_name: resolvedUser?.user_metadata?.full_name || 'Authorized User',
+        role: rpcRole,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      });
     }
   };
 
@@ -208,7 +249,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const refreshProfile = async () => {
     if (user) {
-      await fetchProfile(user.id);
+      await fetchProfile(user.id, user);
     }
   };
 
@@ -226,9 +267,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setSession(null);
   };
 
-  const isSuperAdmin = profile?.role === 'SUPER_ADMIN';
-  const isAdmin = profile?.role === 'ADMIN' || profile?.role === 'SUPER_ADMIN';
-  const isStaff = profile?.role === 'STAFF' || profile?.role === 'NORMAL_USER';
+  const normalizedRole = normalizeRole(profile?.role);
+  const isSuperAdmin = normalizedRole === 'SUPER_ADMIN';
+  const isAdmin = normalizedRole === 'ADMIN' || normalizedRole === 'SUPER_ADMIN';
+  const isStaff = normalizedRole === 'STAFF';
 
   return (
     <AuthContext.Provider value={{ user, profile, session, isLoading, isSuperAdmin, isAdmin, isStaff, signOut, refreshProfile, loginDemoUser }}>

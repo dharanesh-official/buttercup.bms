@@ -1,0 +1,36 @@
+name: Daily Encrypted Database Backup
+
+on:
+  schedule:
+    # 11:59 PM IST (18:29 UTC) every day
+    - cron: '29 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: buttercup-daily-backup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  encrypted-backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run incremental AES-256-GCM backup to private Git repo
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          BACKUP_REPO: ${{ secrets.BACKUP_REPO || 'https://github.com/dharanesh-official/bce_backup.git' }}
+          BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+        run: node scripts/backup/backup.mjs

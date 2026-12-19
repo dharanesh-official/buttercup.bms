@@ -166,7 +166,49 @@ FOR EACH ROW
 EXECUTE FUNCTION public.protect_super_admin_account();
 
 -- ------------------------------------------------------------------------------
--- 4. HARDENED ROW LEVEL SECURITY (RLS) POLICIES
+-- 4. SECURITY DEFINER RBAC HELPERS (AVOID RECURSIVE RLS ON PROFILES)
+-- ------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.is_super_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles
+    WHERE id = auth.uid() AND UPPER(TRIM(role)) = 'SUPER_ADMIN'
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles
+    WHERE id = auth.uid() AND UPPER(TRIM(role)) IN ('ADMIN', 'SUPER_ADMIN')
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_my_role()
+RETURNS TEXT
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT COALESCE(
+    (SELECT UPPER(TRIM(role)) FROM public.profiles WHERE id = auth.uid() LIMIT 1),
+    'STAFF'
+  );
+$$;
+
+-- ------------------------------------------------------------------------------
+-- 5. HARDENED ROW LEVEL SECURITY (RLS) POLICIES
 -- Strict role-based isolation across all application tables
 -- ------------------------------------------------------------------------------
 
@@ -201,14 +243,9 @@ DROP POLICY IF EXISTS "Super Admin only can inspect activity logs" ON public.act
 CREATE POLICY "Super Admin only can inspect activity logs"
 ON public.activity_logs FOR SELECT
 TO authenticated
-USING (
-    EXISTS (
-        SELECT 1 FROM public.profiles
-        WHERE id = auth.uid() AND role = 'SUPER_ADMIN'
-    )
-);
+USING (public.is_super_admin());
 
--- Profiles UPDATE policy: users can update only their own non-role fields; admins/super admins govern profiles
+-- Profiles UPDATE policy: uses SECURITY DEFINER helpers to prevent RLS recursion
 DROP POLICY IF EXISTS "Allow admin or owner to update profile" ON public.profiles;
 CREATE POLICY "Allow admin or owner to update profile"
 ON public.profiles FOR UPDATE
@@ -218,7 +255,7 @@ WITH CHECK (
     public.is_super_admin()
     OR (
         auth.uid() = id
-        AND role = (SELECT p.role FROM public.profiles p WHERE p.id = auth.uid())
+        AND role = public.get_my_role()
     )
     OR (
         public.is_admin()
@@ -226,25 +263,20 @@ WITH CHECK (
     )
 );
 
--- Profiles: Super Admin sees all; Admin sees Staff and Admins; Staff cannot manage users
+-- Profiles SELECT policy: uses SECURITY DEFINER helpers so PostgreSQL never recurses (42P17)
+DROP POLICY IF EXISTS "Allow authenticated users to read profiles" ON public.profiles;
 DROP POLICY IF EXISTS "Profiles read policy" ON public.profiles;
 CREATE POLICY "Profiles read policy"
 ON public.profiles FOR SELECT
 TO authenticated
 USING (
-    -- Super Admin can see everyone
-    EXISTS (SELECT 1 FROM public.profiles WHERE id = auth.uid() AND role = 'SUPER_ADMIN')
-    -- Admins can see non-super-admin profiles
-    OR (
-        EXISTS (SELECT 1 FROM public.profiles WHERE id = auth.uid() AND role = 'ADMIN')
-        AND role != 'SUPER_ADMIN'
-    )
-    -- Users can always see their own profile
-    OR auth.uid() = id
+    auth.uid() = id
+    OR public.is_super_admin()
+    OR (public.is_admin() AND role != 'SUPER_ADMIN')
 );
 
 -- ------------------------------------------------------------------------------
--- 5. DENIAL-OF-SERVICE (DoS) MITIGATION & PERFORMANCE INDEXES
+-- 6. DENIAL-OF-SERVICE (DoS) MITIGATION & PERFORMANCE INDEXES
 -- Prevents database CPU/IO saturation from unindexed table scans
 -- ------------------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS idx_activity_logs_user_timestamp ON public.activity_logs(user_id, created_at DESC);
@@ -253,14 +285,22 @@ CREATE INDEX IF NOT EXISTS idx_event_expenses_event ON public.event_expenses(eve
 CREATE INDEX IF NOT EXISTS idx_bce_transactions_composite ON public.bce_transactions(type, transaction_date DESC);
 CREATE INDEX IF NOT EXISTS idx_venues_composite ON public.venues(city, capacity);
 
--- Enable query statement timeout to protect database connections from exhaustion
-ALTER DATABASE postgres SET statement_timeout = '15s';
+-- Enable query statement timeout safely (skip gracefully if dashboard role lacks ALTER DATABASE privilege)
+DO $$
+BEGIN
+    ALTER DATABASE postgres SET statement_timeout = '15s';
+EXCEPTION
+    WHEN insufficient_privilege THEN NULL;
+END $$;
 
 -- ------------------------------------------------------------------------------
--- 6. PERMISSIONS & SCHEMA CACHE RELOAD
+-- 7. PERMISSIONS & SCHEMA CACHE RELOAD
 -- ------------------------------------------------------------------------------
 GRANT ALL ON TABLE public.security_rate_limits TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION public.check_rate_limit(TEXT, INT, INT) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION public.is_super_admin() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_my_role() TO authenticated;
 GRANT ALL ON TABLE public.activity_logs TO authenticated;
 
 NOTIFY pgrst, 'reload schema';

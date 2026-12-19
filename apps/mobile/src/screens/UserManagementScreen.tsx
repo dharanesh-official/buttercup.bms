@@ -23,8 +23,11 @@ import {
   History,
   Lock,
   Mail,
-  User
-} from 'lucide-react-native';
+  User,
+  Database,
+  RefreshCw
+} from 'lucide-react';
+import { fetchMobileBackupStatus, triggerMobileManualBackup } from '../lib/backupClient';
 
 export const UserManagementScreen: React.FC = () => {
   const { isSuperAdmin, isAdmin } = useMobileAuth();
@@ -36,6 +39,7 @@ export const UserManagementScreen: React.FC = () => {
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<'ADMIN' | 'STAFF'>('STAFF');
   const [formError, setFormError] = useState<string | null>(null);
+  const [backupNotice, setBackupNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // 1. Fetch Profiles
   const { data: rawProfiles = [], isLoading: isProfilesLoading } = useQuery({
@@ -73,6 +77,36 @@ export const UserManagementScreen: React.FC = () => {
       return data || [];
     },
     enabled: isSuperAdmin
+  });
+
+  const {
+    data: backupStatus,
+    isFetching: isBackupStatusLoading,
+    refetch: refetchBackupStatus
+  } = useQuery({
+    queryKey: ['mobile-super-admin-backup-status'],
+    queryFn: fetchMobileBackupStatus,
+    enabled: isSuperAdmin && isLiveSupabase,
+    retry: false
+  });
+
+  const triggerBackupMutation = useMutation({
+    mutationFn: async () => {
+      if (!isLiveSupabase) {
+        throw new Error('Manual backup trigger requires live Supabase mode.');
+      }
+      return triggerMobileManualBackup();
+    },
+    onSuccess: (result) => {
+      setBackupNotice({ type: 'success', text: result.message });
+      queryClient.invalidateQueries({ queryKey: ['mobile-activity-logs'] });
+      setTimeout(() => {
+        refetchBackupStatus();
+      }, 2500);
+    },
+    onError: (err: any) => {
+      setBackupNotice({ type: 'error', text: err?.message || 'Could not trigger backup.' });
+    }
   });
 
   // Create User Mutation
@@ -294,6 +328,90 @@ export const UserManagementScreen: React.FC = () => {
             </View>
           );
         })}
+
+        {/* Encrypted Backup Vault (Super Admin Only) */}
+        {isSuperAdmin && (
+          <View style={styles.backupCard}>
+            <View style={styles.backupHeader}>
+              <View style={styles.backupTitleRow}>
+                <Database size={16} color={colors.primary} />
+                <Text style={styles.backupTitle}>ENCRYPTED BACKUP VAULT (AES-256)</Text>
+              </View>
+              <View style={styles.superAdminTag}>
+                <Lock size={10} color="#7E22CE" />
+                <Text style={styles.superAdminTagText}>SUPER ADMIN</Text>
+              </View>
+            </View>
+            <Text style={styles.backupDesc}>
+              Daily automatic incremental backup runs at 11:59 PM IST (metadata + all app records, excluding Drive photos/PDF binaries). Manual backup runs silently in the background.
+            </Text>
+            <View style={styles.backupStatusBox}>
+              <Text style={styles.backupStatusLabel}>
+                Latest Run:{' '}
+                <Text style={styles.backupStatusValue}>
+                  {!isLiveSupabase
+                    ? 'Offline Demo Mode'
+                    : backupStatus?.latestRun
+                      ? `${backupStatus.latestRun.status || 'unknown'}${
+                          backupStatus.latestRun.conclusion
+                            ? ` (${backupStatus.latestRun.conclusion})`
+                            : ''
+                        }`
+                      : backupStatus?.configured === false
+                        ? 'Awaiting GITHUB_ACTIONS_TOKEN setup'
+                        : 'Ready'}
+                </Text>
+              </Text>
+            </View>
+            {backupNotice && (
+              <View
+                style={[
+                  styles.backupNoticeBox,
+                  backupNotice.type === 'success'
+                    ? styles.backupNoticeSuccess
+                    : styles.backupNoticeError
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.backupNoticeText,
+                    backupNotice.type === 'success'
+                      ? styles.backupNoticeSuccessText
+                      : styles.backupNoticeErrorText
+                  ]}
+                >
+                  {backupNotice.text}
+                </Text>
+              </View>
+            )}
+            <View style={styles.backupActions}>
+              <TouchableOpacity
+                style={styles.backupRefreshBtn}
+                onPress={() => refetchBackupStatus()}
+                disabled={!isLiveSupabase || isBackupStatusLoading}
+              >
+                <RefreshCw size={13} color={colors.textSecondary} />
+                <Text style={styles.backupRefreshText}>Refresh</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.backupTriggerBtn,
+                  (!isLiveSupabase || triggerBackupMutation.isPending) && { opacity: 0.6 }
+                ]}
+                onPress={() => {
+                  setBackupNotice(null);
+                  triggerBackupMutation.mutate();
+                }}
+                disabled={!isLiveSupabase || triggerBackupMutation.isPending}
+              >
+                <Database size={13} color="#FFFFFF" />
+                <Text style={styles.backupTriggerText}>
+                  {triggerBackupMutation.isPending ? 'Starting...' : 'Backup Now'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
 
         {/* Audit Trail Section (Super Admin Only) */}
         {isSuperAdmin && (
@@ -595,6 +713,130 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
     marginBottom: 8
+  },
+  backupCard: {
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 6,
+    padding: 12,
+    marginTop: 14,
+    gap: 8
+  },
+  backupHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8
+  },
+  backupTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1
+  },
+  backupTitle: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    letterSpacing: 0.4
+  },
+  superAdminTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: '#FAF5FF',
+    borderWidth: 1,
+    borderColor: '#E9D5FF',
+    borderRadius: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2
+  },
+  superAdminTagText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#7E22CE'
+  },
+  backupDesc: {
+    fontSize: 11,
+    lineHeight: 16,
+    color: colors.textSecondary
+  },
+  backupStatusBox: {
+    backgroundColor: '#F8F8F8',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6
+  },
+  backupStatusLabel: {
+    fontSize: 11,
+    color: colors.textSecondary
+  },
+  backupStatusValue: {
+    fontWeight: '700',
+    color: colors.textPrimary
+  },
+  backupNoticeBox: {
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 7
+  },
+  backupNoticeSuccess: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0'
+  },
+  backupNoticeError: {
+    backgroundColor: '#FEF2F2',
+    borderColor: '#FECACA'
+  },
+  backupNoticeText: {
+    fontSize: 11,
+    fontWeight: '600'
+  },
+  backupNoticeSuccessText: {
+    color: '#065F46'
+  },
+  backupNoticeErrorText: {
+    color: '#991B1B'
+  },
+  backupActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+    marginTop: 2
+  },
+  backupRefreshBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#FFFFFF'
+  },
+  backupRefreshText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.textSecondary
+  },
+  backupTriggerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 4,
+    backgroundColor: colors.primary
+  },
+  backupTriggerText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#FFFFFF'
   },
   auditTitle: {
     fontSize: 11,
