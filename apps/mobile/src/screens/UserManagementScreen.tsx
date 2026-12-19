@@ -26,7 +26,7 @@ import {
   User,
   Database,
   RefreshCw
-} from 'lucide-react';
+} from 'lucide-react-native';
 import { fetchMobileBackupStatus, triggerMobileManualBackup } from '../lib/backupClient';
 
 export const UserManagementScreen: React.FC = () => {
