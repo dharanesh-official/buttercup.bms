@@ -1,8 +1,44 @@
 import { createClient } from '@supabase/supabase-js';
 import * as FileSystem from 'expo-file-system';
 
-const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co';
-const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || 'placeholder-anon-key';
+function cleanEnvValue(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '');
+}
+
+function isValidSupabaseUrl(url: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  if (lower.includes('placeholder') || lower.includes('your-project') || lower.includes('demo')) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
+
+const rawMobileUrl = cleanEnvValue(process.env.EXPO_PUBLIC_SUPABASE_URL).replace(/\/+$/, '');
+const rawMobileAnonKey = cleanEnvValue(process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY);
+
+export const isLiveSupabase = Boolean(
+  isValidSupabaseUrl(rawMobileUrl) &&
+  rawMobileAnonKey.length >= 20 &&
+  !rawMobileAnonKey.toLowerCase().includes('placeholder') &&
+  !rawMobileAnonKey.toLowerCase().includes('your-anon-key')
+);
+
+const supabaseUrl = isLiveSupabase ? rawMobileUrl : 'https://offline.buttercup.invalid';
+const supabaseAnonKey = isLiveSupabase ? rawMobileAnonKey : 'offline-anon-key';
+
+const offlineFetchGuard: typeof fetch = async () =>
+  new Response(
+    JSON.stringify({ message: 'Live database connection is not configured.' }),
+    { status: 503, headers: { 'Content-Type': 'application/json' } }
+  );
 
 const AUTH_STORAGE_FILE = FileSystem.documentDirectory
   ? `${FileSystem.documentDirectory}buttercup_supabase_auth.json`
@@ -66,13 +102,9 @@ const mobileAuthStorage = {
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
     storage: mobileAuthStorage,
-    autoRefreshToken: true,
-    persistSession: true,
+    autoRefreshToken: isLiveSupabase,
+    persistSession: isLiveSupabase,
     detectSessionInUrl: false
-  }
+  },
+  ...(isLiveSupabase ? {} : { global: { fetch: offlineFetchGuard } })
 });
-
-export const isLiveSupabase = Boolean(
-  process.env.EXPO_PUBLIC_SUPABASE_URL &&
-  !process.env.EXPO_PUBLIC_SUPABASE_URL.includes('placeholder')
-);

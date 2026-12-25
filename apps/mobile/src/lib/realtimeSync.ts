@@ -19,18 +19,14 @@ export function setupRealtimeSync(queryClient: QueryClient) {
         event: '*',
         schema: 'public'
       },
-      (payload) => {
-        console.log('[Mobile Realtime Sync] Table changed:', payload.table, payload.eventType);
+      () => {
         // Instantly invalidate queries so all views refresh immediately
         queryClient.invalidateQueries();
       }
     )
-    .subscribe((status, err) => {
-      if (status === 'SUBSCRIBED') {
-        console.log('[Mobile Realtime Sync] Subscribed to Supabase PostgreSQL changes');
-      }
-      if (err) {
-        console.warn('[Mobile Realtime Sync] Subscription warning:', err);
+    .subscribe((status) => {
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        supabase.removeChannel(channel);
       }
     });
 

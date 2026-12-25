@@ -140,11 +140,35 @@ function setStore<T>(key: string, val: T) {
   localStorage.setItem('buttercup_' + key, JSON.stringify(val));
 }
 
-// Check if Supabase credentials are configured or default placeholders
+function cleanEnvValue(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '');
+}
+
+function isValidSupabaseUrl(url: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  if (lower.includes('placeholder') || lower.includes('your-project') || lower.includes('demo')) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
+
+const configuredUrl = cleanEnvValue(import.meta.env.VITE_SUPABASE_URL);
+const configuredAnonKey = cleanEnvValue(import.meta.env.VITE_SUPABASE_ANON_KEY);
+
+// Check that both Supabase URL and public anon key are genuinely configured
 export const isLiveSupabase = Boolean(
-  import.meta.env.VITE_SUPABASE_URL &&
-  !import.meta.env.VITE_SUPABASE_URL.includes('placeholder') &&
-  !import.meta.env.VITE_SUPABASE_URL.includes('demo')
+  isValidSupabaseUrl(configuredUrl) &&
+  configuredAnonKey.length >= 20 &&
+  !configuredAnonKey.toLowerCase().includes('placeholder') &&
+  !configuredAnonKey.toLowerCase().includes('your-anon-key')
 );
 
 // Offline Data Store API

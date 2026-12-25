@@ -51,14 +51,10 @@ export const UserManagementPage: React.FC = () => {
     }
   });
 
-  // If non-admin tries to view, strictly protect the route
-  if (!isAdmin) {
-    return <Navigate to="/" replace />;
-  }
-
   // Fetch all profiles - If standard Admin, filter out Super Admin so Admin is unaware of Super Admin existence
   const { data: rawProfiles = [], isLoading } = useQuery({
     queryKey: ['admin-profiles'],
+    enabled: isAdmin,
     queryFn: async () => {
       if (!isLiveSupabase) return localStore.getProfiles();
       const { data, error } = await supabase
@@ -79,6 +75,7 @@ export const UserManagementPage: React.FC = () => {
   // Fetch Activity Logs - ONLY for Super Admin
   const { data: logs = [] } = useQuery({
     queryKey: ['admin-activity-logs'],
+    enabled: isAdmin && isSuperAdmin,
     queryFn: async () => {
       if (!isSuperAdmin) return [];
       if (!isLiveSupabase) {
@@ -100,8 +97,7 @@ export const UserManagementPage: React.FC = () => {
         .limit(25);
       if (error) throw error;
       return data || [];
-    },
-    enabled: isSuperAdmin
+    }
   });
 
   const createUserMutation = useMutation({
@@ -174,6 +170,11 @@ export const UserManagementPage: React.FC = () => {
       alert(formatFriendlyError(err, 'Failed to delete user'));
     }
   });
+
+  // If non-admin tries to view, strictly protect the route
+  if (!isAdmin) {
+    return <Navigate to="/" replace />;
+  }
 
   return (
     <div className="space-y-6">
@@ -340,7 +341,7 @@ export const UserManagementPage: React.FC = () => {
                         : ''
                     }`
                   : backupStatus?.configured === false
-                    ? 'Awaiting GITHUB_ACTIONS_TOKEN setup on Vercel'
+                    ? 'Manual trigger not configured on server yet'
                     : 'No runs recorded yet'}
             </span>
             {backupStatus?.repo && (

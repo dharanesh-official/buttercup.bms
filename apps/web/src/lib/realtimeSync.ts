@@ -3,7 +3,7 @@ import { supabase, isLiveSupabase } from './supabase';
 
 /**
  * Initializes continuous real-time WebSocket synchronization with Supabase on the web.
- * Listens to all PostgreSQL changes and instantly triggers cache invalidation.
+ * Only starts for authenticated sessions and avoids printing schema/endpoint details to Console.
  */
 export function setupRealtimeSync(queryClient: QueryClient) {
   if (!isLiveSupabase) {
@@ -18,18 +18,14 @@ export function setupRealtimeSync(queryClient: QueryClient) {
         event: '*',
         schema: 'public'
       },
-      (payload) => {
-        console.log('[Web Realtime Sync] Table changed:', payload.table, payload.eventType);
+      () => {
         // Instantly invalidate queries so all views refresh immediately
         queryClient.invalidateQueries();
       }
     )
-    .subscribe((status, err) => {
-      if (status === 'SUBSCRIBED') {
-        console.log('[Web Realtime Sync] Subscribed to Supabase PostgreSQL changes');
-      }
-      if (err) {
-        console.warn('[Web Realtime Sync] Subscription warning:', err);
+    .subscribe((status) => {
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        supabase.removeChannel(channel);
       }
     });
 

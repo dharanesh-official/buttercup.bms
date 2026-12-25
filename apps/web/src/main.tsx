@@ -3,7 +3,6 @@ import ReactDOM from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from './App';
 import './index.css';
-import { setupRealtimeSync } from './lib/realtimeSync';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -15,9 +14,6 @@ const queryClient = new QueryClient({
     }
   }
 });
-
-// Start continuous Supabase WebSocket Realtime Synchronization across all tables
-setupRealtimeSync(queryClient);
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

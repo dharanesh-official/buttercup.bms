@@ -88,8 +88,8 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       ]);
       if (isSuper === true) return 'SUPER_ADMIN';
       if (isAdm === true) return 'ADMIN';
-    } catch (rpcErr) {
-      console.warn('Error checking role via server RPC:', rpcErr);
+    } catch {
+      // Fallback safely to STAFF on RPC failure
     }
     return 'STAFF';
   };
@@ -133,10 +133,6 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         .eq('id', authUser.id)
         .maybeSingle();
 
-      if (error) {
-        console.warn('Error fetching profile from Supabase:', error);
-      }
-
       let resolvedProfile: Profile;
       if (data && !error) {
         const typed = data as Profile;
@@ -152,8 +148,7 @@ export const MobileAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setProfile(resolvedProfile);
       await writePersistedUser({ user: authUser, profile: resolvedProfile });
       return resolvedProfile;
-    } catch (err) {
-      console.error('Failed to load profile:', err);
+    } catch {
       const rpcRole = isLiveSupabase ? await resolveRoleViaServerRpc() : 'STAFF';
       const fallback = buildFallbackProfile(authUser.id, userEmail, metadataName, rpcRole);
       setProfile(fallback);

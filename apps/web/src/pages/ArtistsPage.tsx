@@ -150,10 +150,7 @@ export const ArtistsPage: React.FC = () => {
       // Ensure category and city are saved
       const categoryExists = categories.some((c) => c.name === cleanCategory);
       if (!categoryExists) {
-        const { error: catErr } = await supabase.from('categories').insert([{ name: cleanCategory }]);
-        if (catErr && !catErr.message.includes('duplicate')) {
-          console.warn('Note on category insertion:', catErr.message);
-        }
+        await supabase.from('categories').insert([{ name: cleanCategory }]);
       }
       await saveCityName(validated.city);
 

@@ -131,11 +131,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     );
 
     if (!dispatchResp.ok) {
-      const errTxt = await dispatchResp.text().catch(() => '');
       return sendError(
         res,
         502,
-        `Could not start GitHub backup workflow (HTTP ${dispatchResp.status}). ${errTxt.slice(0, 120)}`
+        `Could not start backup workflow (HTTP ${dispatchResp.status}).`
       );
     }
 

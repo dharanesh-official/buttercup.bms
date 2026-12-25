@@ -114,16 +114,17 @@ export function formatFriendlyError(err: any, defaultFallback = 'An unexpected e
     }
   }
 
-  // 3. Clean up database / Supabase RPC error prefixes
+  // 3. Clean up database / Supabase RPC error prefixes and redact any backend URLs
   if (typeof err.message === 'string') {
     let clean = err.message.trim();
     // Strip error code prefixes like "P0001: ", "2BP01: ", "ERROR: "
     clean = clean.replace(/^(ERROR:\s*|[A-Z0-9]{5}:\s*)/i, '');
+    clean = clean.replace(/https?:\/\/[^\s)]+/gi, '[server]');
     return clean || defaultFallback;
   }
 
   if (typeof err === 'string') {
-    return err.trim() || defaultFallback;
+    return err.trim().replace(/https?:\/\/[^\s)]+/gi, '[server]') || defaultFallback;
   }
 
   return defaultFallback;

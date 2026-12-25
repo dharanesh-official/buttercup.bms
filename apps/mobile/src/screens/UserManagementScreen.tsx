@@ -358,7 +358,7 @@ export const UserManagementScreen: React.FC = () => {
                             : ''
                         }`
                       : backupStatus?.configured === false
-                        ? 'Awaiting GITHUB_ACTIONS_TOKEN setup'
+                        ? 'Manual trigger not configured on server yet'
                         : 'Ready'}
                 </Text>
               </Text>

@@ -40,7 +40,6 @@ export const FeedbackScreen: React.FC = () => {
         .select('*')
         .order('created_at', { ascending: false });
       if (error) {
-        console.warn('Falling back to local notes store:', error.message);
         return mobileStore.getFeedback();
       }
       return (data || []) as SelfFeedback[];

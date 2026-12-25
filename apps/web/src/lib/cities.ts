@@ -86,15 +86,7 @@ export async function saveCityName(rawCity: string): Promise<string | null> {
       .upsert([{ name: clean }], { onConflict: 'name' });
 
     if (error) {
-      const msg = String(error.message || '').toLowerCase();
-      const isMissingTable =
-        error.code === '42P01' ||
-        error.code === 'PGRST205' ||
-        msg.includes('schema cache') ||
-        msg.includes('does not exist');
-      if (!isMissingTable && !msg.includes('duplicate')) {
-        console.warn('Note on saving city name:', error.message);
-      }
+      // Cache fallback already saved cleanly; avoid noisy browser console warnings
     }
   } catch {
     // Cache fallback already saved cleanly

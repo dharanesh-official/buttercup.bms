@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { supabase, logUserActivity } from '../lib/supabase';
-import { rateLimiter } from '../lib/security';
+import { supabase, logUserActivity, isLiveSupabase } from '../lib/supabase';
+import { rateLimiter, formatFriendlyError } from '../lib/security';
 import { Lock, Mail, AlertCircle, ArrowRight, ShieldCheck } from 'lucide-react';
 
 export const SignInPage: React.FC = () => {
@@ -36,6 +36,11 @@ export const SignInPage: React.FC = () => {
       return;
     }
 
+    if (!isLiveSupabase) {
+      setErrorMsg('Database connection is not configured for this environment. Please contact your administrator.');
+      return;
+    }
+
     setIsSubmitting(true);
 
     try {
@@ -45,13 +50,13 @@ export const SignInPage: React.FC = () => {
       });
 
       if (error) {
-        setErrorMsg(error.message);
+        setErrorMsg(formatFriendlyError(error, 'Invalid login credentials.'));
       } else if (data.user) {
         rateLimiter.resetLimit('login_attempt');
         await logUserActivity('LOGIN', 'AUTH', data.user.id);
       }
     } catch (err: any) {
-      setErrorMsg(err.message || 'An error occurred during authentication');
+      setErrorMsg(formatFriendlyError(err, 'An error occurred during authentication.'));
     } finally {
       setIsSubmitting(false);
     }

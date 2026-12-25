@@ -70,13 +70,14 @@ function MobileAppMain() {
   const slideAnim = useRef(new Animated.Value(-SIDEBAR_WIDTH)).current;
   const backdropAnim = useRef(new Animated.Value(0)).current;
 
-  // Supabase WebSocket Realtime Synchronization across all tables
+  // Supabase WebSocket Realtime Synchronization across all tables (authenticated only)
   useEffect(() => {
+    if (!user) return;
     const cleanup = setupRealtimeSync(queryClient);
     return () => {
       cleanup();
     };
-  }, []);
+  }, [user]);
 
   const openSidebar = () => {
     setIsSidebarOpen(true);

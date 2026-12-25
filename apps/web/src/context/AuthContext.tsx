@@ -51,15 +51,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       localStorage.removeItem('buttercup_demo_profile');
     }
 
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setUser(session?.user ?? null);
-      if (session?.user) {
-        fetchProfile(session.user.id, session.user).finally(() => setIsLoading(false));
-      } else {
+    if (!isLiveSupabase) {
+      setIsLoading(false);
+      return;
+    }
+
+    supabase.auth
+      .getSession()
+      .then(({ data: { session }, error }) => {
+        if (error) {
+          supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+          setSession(null);
+          setUser(null);
+          setProfile(null);
+          setIsLoading(false);
+          return;
+        }
+        setSession(session);
+        setUser(session?.user ?? null);
+        if (session?.user) {
+          fetchProfile(session.user.id, session.user).finally(() => setIsLoading(false));
+        } else {
+          setIsLoading(false);
+        }
+      })
+      .catch(() => {
         setIsLoading(false);
-      }
-    });
+      });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       setSession(session);
@@ -163,8 +181,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ]);
       if (isSuper === true) return 'SUPER_ADMIN';
       if (isAdm === true) return 'ADMIN';
-    } catch (rpcErr) {
-      console.warn('Error checking role via server RPC:', rpcErr);
+    } catch {
+      // Fallback safely to STAFF on RPC failure
     }
     return 'STAFF';
   };
@@ -187,10 +205,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
-      if (error) {
-        console.warn('Error fetching profile from Supabase:', error);
-      }
-
       const rpcRole = await resolveRoleViaServerRpc();
       setProfile({
         id: userId,
@@ -200,8 +214,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       });
-    } catch (err) {
-      console.error('Error fetching profile:', err);
+    } catch {
       const rpcRole = await resolveRoleViaServerRpc();
       setProfile({
         id: userId,

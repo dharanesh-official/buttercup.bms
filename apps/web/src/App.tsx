@@ -1,6 +1,9 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { isLiveSupabase } from './lib/supabase';
+import { setupRealtimeSync } from './lib/realtimeSync';
 import { MainLayout } from './components/layout/MainLayout';
 import { SignInPage } from './pages/SignInPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -16,6 +19,12 @@ import { InvoicesPage } from './pages/InvoicesPage';
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, isLoading } = useAuth();
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    if (!user || !isLiveSupabase) return;
+    return setupRealtimeSync(queryClient);
+  }, [user, queryClient]);
 
   if (isLoading) {
     return (
